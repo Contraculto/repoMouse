@@ -6,6 +6,42 @@ All notable changes to repoMouse are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-06
+
+### Added
+
+- Repository renames. A repo can list the names it used to have under
+  `previous_names`; `sync` moves the bare repo on disk (history and hooks
+  included) and the old names keep working as aliases, so existing clones do not
+  need their remote changed. Ambiguous states (both paths on disk, or two
+  previous names on disk) abort the sync without touching anything.
+- End-to-end regression test: push `master` into a freshly created repo, then
+  `git clone` through the forced-command path and assert the files are checked
+  out and the default branch is `master`.
+
+### Fixed
+
+- `sync` set every new repo's `HEAD` to `refs/heads/main` at creation and never
+  revisited it, so a project pushed with `master` (or any other default branch)
+  left the bare repo with an unborn `HEAD`. Cloning such a repo exits **0** while
+  checking out nothing, with only a stderr warning ("remote HEAD refers to
+  nonexistent ref, unable to checkout"), which is invisible to existing
+  checkouts and surfaces only on fresh clones (CI runners, new machines).
+  The pre-receive hook now repoints an unborn `HEAD` when a push creates the
+  repository's first branch, and `sync` repairs repos that are already broken.
+  Selection is `main`, then `master`, then the most recently committed branch;
+  an established default is never moved by pushing an unrelated topic branch.
+  The repair writes `HEAD` directly (temp file + rename) rather than going
+  through `git symbolic-ref`: receive-pack runs hooks inside its object
+  quarantine, where git rejects any ref update ("ref updates forbidden inside
+  quarantine environment"), so the heal silently did nothing there and the
+  regression test above failed on modern git.
+
+### Changed
+
+- The e2e suite no longer uses `git init -b`, which requires git >= 2.28, so it
+  also runs against the older git found on long-lived servers.
+
 ## [1.1.1] - 2026-11-27
 
 ### Fixed

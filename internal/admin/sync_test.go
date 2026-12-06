@@ -165,6 +165,64 @@ func TestEnsureRepos_leavesExistingReposAlone(t *testing.T) {
 	}
 }
 
+// A repo whose HEAD points at a branch that does not exist (every repo created
+// before the fix, pushed with "master") must be repaired by a plain sync.
+func TestEnsureRepos_healsDanglingHead(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "test@example.com")
+	t.Setenv("GIT_COMMITTER_NAME", "Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "test@example.com")
+
+	reposDir := filepath.Join(home, "repos")
+	repoPath := filepath.Join(reposDir, "myrepo.git")
+	if err := os.MkdirAll(reposDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	git := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	git(reposDir, "init", "--bare", "-q", "myrepo.git")
+
+	// One commit on "master", pushed in the way a real project would.
+	work := filepath.Join(home, "work")
+	git(home, "init", "-q", work)
+	git(work, "symbolic-ref", "HEAD", "refs/heads/master")
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("a\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	git(work, "add", "-A")
+	git(work, "commit", "-q", "-m", "a")
+	git(work, "push", "-q", repoPath, "HEAD:refs/heads/master")
+
+	// The broken state: HEAD -> main, but only master exists.
+	git(repoPath, "symbolic-ref", "HEAD", "refs/heads/main")
+
+	cfg := testConfig(t, reposDir)
+	if err := ensureRepos(cfg, "/usr/local/bin/repomouse"); err != nil {
+		t.Fatalf("ensureRepos: %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Join(repoPath, "HEAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(data)); got != "ref: refs/heads/master" {
+		t.Errorf("HEAD = %q, want ref: refs/heads/master", got)
+	}
+}
+
 func TestEnsureRepos_rejectsUnsafeNames(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -544,5 +602,194 @@ func TestRebuildAuthorizedKeys_dropsLegacyHeaderOnly(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "rod@laptop") {
 		t.Errorf("personal key was dropped:\n%s", data)
+	}
+}
+
+// mkBareRepo creates a bare repo and a marker file inside it, standing in for
+// the objects a real repo holds.
+func mkBareRepo(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "--bare", path).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(path, "marker"), []byte("history\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func renameConfig(t *testing.T, reposDir string, reposYAML string) *config.Config {
+	t.Helper()
+	cfg, err := config.Parse([]byte("server:\n  repos_dir: " + reposDir + "\nrepos:\n" + reposYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestApplyRenames_movesRepo(t *testing.T) {
+	reposDir := filepath.Join(t.TempDir(), "repos")
+	oldPath := filepath.Join(reposDir, "oldname.git")
+	mkBareRepo(t, oldPath)
+
+	cfg := renameConfig(t, reposDir, `
+  team/newname:
+    previous_names: [oldname]
+    rules:
+      - "R = @all"
+`)
+
+	if err := applyRenames(cfg); err != nil {
+		t.Fatalf("applyRenames: %v", err)
+	}
+
+	// Nested current name: the parent directory must be created.
+	newPath := filepath.Join(reposDir, "team", "newname.git")
+	marker, err := os.ReadFile(filepath.Join(newPath, "marker"))
+	if err != nil {
+		t.Fatalf("repo was not moved: %v", err)
+	}
+	if string(marker) != "history\n" {
+		t.Errorf("marker = %q, want history", marker)
+	}
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Errorf("old repo still exists at %s", oldPath)
+	}
+
+	// Idempotent: the old path is gone, so there is nothing left to do.
+	if err := applyRenames(cfg); err != nil {
+		t.Fatalf("second applyRenames: %v", err)
+	}
+}
+
+func TestApplyRenames_refusesWhenBothPathsExist(t *testing.T) {
+	reposDir := filepath.Join(t.TempDir(), "repos")
+	mkBareRepo(t, filepath.Join(reposDir, "oldname.git"))
+	mkBareRepo(t, filepath.Join(reposDir, "newname.git"))
+	both := filepath.Join(reposDir, "newname.git", "marker")
+	if err := os.WriteFile(both, []byte("current\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := renameConfig(t, reposDir, `
+  newname:
+    previous_names: [oldname]
+    rules:
+      - "R = @all"
+`)
+
+	err := applyRenames(cfg)
+	if err == nil {
+		t.Fatal("expected an error when both paths exist")
+	}
+	if !strings.Contains(err.Error(), "both") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	// Nothing must be moved or overwritten.
+	if _, err := os.Stat(filepath.Join(reposDir, "oldname.git", "marker")); err != nil {
+		t.Errorf("old repo was touched: %v", err)
+	}
+	if data, err := os.ReadFile(both); err != nil || string(data) != "current\n" {
+		t.Errorf("current repo was overwritten: %q, %v", data, err)
+	}
+}
+
+func TestApplyRenames_refusesMultiplePreviousNamesOnDisk(t *testing.T) {
+	reposDir := filepath.Join(t.TempDir(), "repos")
+	mkBareRepo(t, filepath.Join(reposDir, "old1.git"))
+	mkBareRepo(t, filepath.Join(reposDir, "old2.git"))
+
+	cfg := renameConfig(t, reposDir, `
+  newname:
+    previous_names: [old1, old2]
+    rules:
+      - "R = @all"
+`)
+
+	err := applyRenames(cfg)
+	if err == nil {
+		t.Fatal("expected an error for ambiguous renames")
+	}
+	if !strings.Contains(err.Error(), "more than one previous name") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	for _, old := range []string{"old1.git", "old2.git"} {
+		if _, err := os.Stat(filepath.Join(reposDir, old, "marker")); err != nil {
+			t.Errorf("%s was moved despite the ambiguity: %v", old, err)
+		}
+	}
+}
+
+func TestApplyRenames_refusesNonBarePath(t *testing.T) {
+	reposDir := filepath.Join(t.TempDir(), "repos")
+	stray := filepath.Join(reposDir, "oldname.git")
+	if err := os.MkdirAll(stray, 0750); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := renameConfig(t, reposDir, `
+  newname:
+    previous_names: [oldname]
+    rules:
+      - "R = @all"
+`)
+
+	err := applyRenames(cfg)
+	if err == nil {
+		t.Fatal("expected an error for a non-bare directory")
+	}
+	if !strings.Contains(err.Error(), "not a bare git repository") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if _, err := os.Stat(stray); err != nil {
+		t.Errorf("stray directory was moved: %v", err)
+	}
+}
+
+func TestSync_appliesRenames(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	reposDir := filepath.Join(home, "repos")
+	adminPath := filepath.Join(reposDir, "admin.git")
+	if err := os.MkdirAll(reposDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("git", "init", "--bare", adminPath).Run(); err != nil {
+		t.Fatal(err)
+	}
+	mkBareRepo(t, filepath.Join(reposDir, "oldrepo.git"))
+
+	cfgYAML := `
+server:
+  repos_dir: ` + reposDir + `
+users:
+  alice:
+    admin: true
+    keys:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID alice@laptop"
+repos:
+  newrepo:
+    previous_names: [oldrepo]
+    rules:
+      - "RW+ = alice"
+`
+	if err := commitInitialConfig(adminPath, cfgYAML); err != nil {
+		t.Fatalf("commitInitialConfig: %v", err)
+	}
+	if err := Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(reposDir, "newrepo.git", "marker")); err != nil {
+		t.Errorf("repo was not renamed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(reposDir, "oldrepo.git")); !os.IsNotExist(err) {
+		t.Errorf("old repo still exists after sync")
 	}
 }

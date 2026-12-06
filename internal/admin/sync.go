@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"contraculto.com/repomouse/internal/config"
+	"contraculto.com/repomouse/internal/repo"
 )
 
 // Sync reads the config from the admin repo, writes the cache, rebuilds
@@ -24,6 +25,12 @@ func Sync() error {
 	data, cfg, err := config.Load(adminPath)
 	if err != nil {
 		return err
+	}
+
+	// Apply renames before recording the new config: if a rename cannot be done
+	// safely, sync fails and the server keeps the previous working config.
+	if err := applyRenames(cfg); err != nil {
+		return fmt.Errorf("applying renames: %w", err)
 	}
 
 	if err := writeCache(data); err != nil {
@@ -233,6 +240,96 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	return os.Rename(name, path)
 }
 
+// pendingRename is a bare repo that must be moved on disk to match the config.
+type pendingRename struct {
+	oldName string
+	newName string
+}
+
+// applyRenames moves bare repos from a name listed in previous_names to the
+// repo's current name. The plan is built in full before anything is moved, so an
+// ambiguous config (both names on disk, or two previous names on disk) fails
+// without touching the repos.
+func applyRenames(cfg *config.Config) error {
+	renames, err := planRenames(cfg)
+	if err != nil {
+		return err
+	}
+	for _, r := range renames {
+		from := config.RepoPath(cfg.ReposDir, r.oldName)
+		to := config.RepoPath(cfg.ReposDir, r.newName)
+		// Nested names (team/project) need their parent directory to exist.
+		if err := os.MkdirAll(filepath.Dir(to), 0750); err != nil {
+			return err
+		}
+		if err := os.Rename(from, to); err != nil {
+			return fmt.Errorf("renaming repo %q to %q: %w", r.oldName, r.newName, err)
+		}
+		fmt.Fprintf(os.Stderr, "repoMouse: renamed repository %q to %q\n", r.oldName, r.newName)
+	}
+	return nil
+}
+
+func planRenames(cfg *config.Config) ([]pendingRename, error) {
+	// Sort names so the plan, and any error about it, is deterministic.
+	names := make([]string, 0, len(cfg.Repos))
+	for name := range cfg.Repos {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var plans []pendingRename
+	for _, name := range names {
+		repo := cfg.Repos[name]
+		if len(repo.PreviousNames) == 0 {
+			continue
+		}
+
+		target := config.RepoPath(cfg.ReposDir, name)
+		targetExists, err := pathExists(target)
+		if err != nil {
+			return nil, err
+		}
+
+		var existing []string
+		for _, old := range repo.PreviousNames {
+			exists, err := pathExists(config.RepoPath(cfg.ReposDir, old))
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				existing = append(existing, old)
+			}
+		}
+		if len(existing) == 0 {
+			// Already renamed (or never existed): nothing to do.
+			continue
+		}
+		if len(existing) > 1 {
+			return nil, fmt.Errorf("repo %q: more than one previous name exists on disk (%s); merge them manually", name, strings.Join(existing, ", "))
+		}
+		if targetExists {
+			return nil, fmt.Errorf("repo %q: both the previous name %q and the current name exist on disk; remove or merge one manually", name, existing[0])
+		}
+		if !isBareRepo(config.RepoPath(cfg.ReposDir, existing[0])) {
+			return nil, fmt.Errorf("repo %q: %s is not a bare git repository; refusing to move it", name, config.RepoPath(cfg.ReposDir, existing[0]))
+		}
+		plans = append(plans, pendingRename{oldName: existing[0], newName: name})
+	}
+	return plans, nil
+}
+
+func pathExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, err
+}
+
 func ensureRepos(cfg *config.Config, exePath string) error {
 	if err := os.MkdirAll(cfg.ReposDir, 0750); err != nil {
 		return err
@@ -247,9 +344,32 @@ func ensureRepos(cfg *config.Config, exePath string) error {
 				return fmt.Errorf("creating repo %q: %w", name, err)
 			}
 			fmt.Fprintf(os.Stderr, "repoMouse: created repository %q\n", name)
+			continue
+		}
+		// Existing repos are never re-initialized, but a HEAD left dangling by an
+		// earlier push (or by an older binary) is repaired here, so a plain
+		// `sync` heals clones. Non-repo directories are left untouched.
+		if isBareRepo(repoPath) {
+			healRepoHEAD(name, repoPath)
 		}
 	}
 	return nil
+}
+
+// healRepoHEAD repoints an unborn HEAD at a branch that exists.
+//
+// Reported but never fatal: HEAD is invisible to existing checkouts, and a
+// cosmetic problem must not block an admin config push (sync runs in the
+// post-receive hook, where a non-zero exit turns into a confusing push failure).
+func healRepoHEAD(name, repoPath string) {
+	chosen, healed, err := repo.HealHEAD(repoPath, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "repoMouse: warning: %s: %v\n", name, err)
+		return
+	}
+	if healed {
+		fmt.Fprintf(os.Stderr, "repoMouse: repaired default branch of %q: %s\n", name, chosen)
+	}
 }
 
 func initRepo(repoPath, exePath string) error {
@@ -258,7 +378,10 @@ func initRepo(repoPath, exePath string) error {
 	if err := cmd.Run(); err != nil {
 		return err
 	}
-	// Set default branch to main regardless of git's global default.
+	// Placeholder default branch, set explicitly so the result does not depend on
+	// the server's init.defaultBranch. An empty repo has no branch to point at
+	// yet, so the first push fixes this via the pre-receive hook (see
+	// healDefaultBranch): a "master" project must not leave HEAD dangling.
 	if err := exec.Command("git", "-C", repoPath, "symbolic-ref", "HEAD", "refs/heads/main").Run(); err != nil {
 		return err
 	}

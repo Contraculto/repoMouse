@@ -10,9 +10,18 @@ import (
 
 	"contraculto.com/repomouse/internal/access"
 	"contraculto.com/repomouse/internal/config"
+	"contraculto.com/repomouse/internal/repo"
 )
 
-const zeroSHA = "0000000000000000000000000000000000000000"
+const (
+	zeroSHA     = "0000000000000000000000000000000000000000"
+	headsPrefix = "refs/heads/"
+)
+
+// refUpdate is one "oldSHA newSHA refname" triplet from the pre-receive input.
+type refUpdate struct {
+	oldSHA, newSHA, refname string
+}
 
 // isZeroSHA reports whether s is the all-zero object name git uses for "no
 // object" (40 zeros for SHA-1 repos, 64 for SHA-256 repos).
@@ -70,12 +79,14 @@ func runChecks(username string, stdin io.Reader) error {
 	repoPath := config.RepoPath(cfg.ReposDir, repoName)
 
 	scanner := bufio.NewScanner(stdin)
+	var updates []refUpdate
 	for scanner.Scan() {
 		parts := strings.Fields(scanner.Text())
 		if len(parts) != 3 {
 			continue
 		}
 		oldSHA, newSHA, refname := parts[0], parts[1], parts[2]
+		updates = append(updates, refUpdate{oldSHA: oldSHA, newSHA: newSHA, refname: refname})
 		if !isObjectName(oldSHA) || !isObjectName(newSHA) {
 			return fmt.Errorf("malformed ref update for %s", refname)
 		}
@@ -93,7 +104,41 @@ func runChecks(username string, stdin io.Reader) error {
 			return fmt.Errorf("%s: force push to %s denied for %q", repoName, refname, username)
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+
+	// Everything above passed, so the refs are about to exist: repair HEAD now.
+	healDefaultBranch(repoPath, updates)
+	return nil
+}
+
+// healDefaultBranch points an unborn HEAD at a branch that exists — or, on a
+// repository's first push, at the branch being pushed.
+//
+// A repo created by `sync` starts as HEAD -> refs/heads/main. Push a "master"
+// project into it and HEAD dangles: `git clone` then exits 0 while checking out
+// nothing, warning only on stderr. Existing checkouts never read HEAD, so the
+// damage stays invisible until someone clones fresh (CI, a new laptop).
+//
+// Best effort on purpose: a cosmetic ref must never reject a valid push.
+func healDefaultBranch(repoPath string, updates []refUpdate) {
+	prefer := make([]string, 0, len(updates))
+	for _, u := range updates {
+		if isZeroSHA(u.newSHA) || !strings.HasPrefix(u.refname, headsPrefix) {
+			continue
+		}
+		prefer = append(prefer, strings.TrimPrefix(u.refname, headsPrefix))
+	}
+
+	chosen, healed, err := repo.HealHEAD(repoPath, prefer)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "repoMouse: warning: could not repair HEAD: %v\n", err)
+		return
+	}
+	if healed {
+		fmt.Fprintf(os.Stderr, "repoMouse: default branch set to %q\n", chosen)
+	}
 }
 
 // isFastForward returns true if newSHA is a descendant of oldSHA.

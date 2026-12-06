@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -36,6 +37,10 @@ type User struct {
 // Repo holds the parsed rules for a repository.
 type Repo struct {
 	Rules []Rule
+	// PreviousNames are names this repository used to have. sync moves the bare
+	// repo to its current name when exactly one of these exists on disk, and the
+	// old names keep working as aliases so existing clones do not break.
+	PreviousNames []string
 }
 
 // Config is the fully parsed configuration.
@@ -44,6 +49,8 @@ type Config struct {
 	Users    map[string]User
 	Groups   map[string][]string
 	Repos    map[string]Repo
+	// Aliases maps a repository's previous name to its current name.
+	Aliases map[string]string
 }
 
 type rawConfig struct {
@@ -53,7 +60,8 @@ type rawConfig struct {
 	Users  map[string]User     `yaml:"users"`
 	Groups map[string][]string `yaml:"groups"`
 	Repos  map[string]struct {
-		Rules []string `yaml:"rules"`
+		Rules         []string `yaml:"rules"`
+		PreviousNames []string `yaml:"previous_names"`
 	} `yaml:"repos"`
 }
 
@@ -89,6 +97,7 @@ func Parse(data []byte) (*Config, error) {
 		Users:    raw.Users,
 		Groups:   raw.Groups,
 		Repos:    make(map[string]Repo, len(raw.Repos)),
+		Aliases:  make(map[string]string),
 	}
 	if cfg.Users == nil {
 		cfg.Users = make(map[string]User)
@@ -116,7 +125,15 @@ func Parse(data []byte) (*Config, error) {
 		}
 	}
 
-	for name, r := range raw.Repos {
+	// Sort repo names so validation errors do not depend on map iteration order.
+	repoNames := make([]string, 0, len(raw.Repos))
+	for name := range raw.Repos {
+		repoNames = append(repoNames, name)
+	}
+	sort.Strings(repoNames)
+
+	for _, name := range repoNames {
+		r := raw.Repos[name]
 		if err := ValidateRepoName(name); err != nil {
 			return nil, fmt.Errorf("repo %q: %w", name, err)
 		}
@@ -127,9 +144,50 @@ func Parse(data []byte) (*Config, error) {
 		if err != nil {
 			return nil, err
 		}
+		repo.PreviousNames = r.PreviousNames
 		cfg.Repos[name] = repo
 	}
+
+	if err := buildAliases(cfg, repoNames); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+// buildAliases validates previous_names and fills cfg.Aliases. It runs after
+// Repos is populated and repoNames is sorted, so errors are deterministic.
+func buildAliases(cfg *Config, repoNames []string) error {
+	for _, name := range repoNames {
+		for _, old := range cfg.Repos[name].PreviousNames {
+			if err := ValidateRepoName(old); err != nil {
+				return fmt.Errorf("repo %q: previous name %q: %w", name, old, err)
+			}
+			if old == AdminRepoName {
+				return fmt.Errorf("repo %q: previous name %q is reserved for the config repo", name, old)
+			}
+			if old == name {
+				return fmt.Errorf("repo %q: previous name is the current name", name)
+			}
+			if _, ok := cfg.Repos[old]; ok {
+				return fmt.Errorf("repo %q: previous name %q is also a repository in the config", name, old)
+			}
+			if canonical, ok := cfg.Aliases[old]; ok {
+				return fmt.Errorf("repo %q: previous name %q already lists %q as its current name", name, old, canonical)
+			}
+			cfg.Aliases[old] = name
+		}
+	}
+	return nil
+}
+
+// CanonicalRepo returns the current name of a repository, following
+// previous_names aliases. Names that are neither current repos nor aliases are
+// returned unchanged, so callers can still report "unknown repository".
+func (c *Config) CanonicalRepo(name string) string {
+	if canonical, ok := c.Aliases[name]; ok {
+		return canonical
+	}
+	return name
 }
 
 func parseRepo(name string, rawRules []string) (Repo, error) {

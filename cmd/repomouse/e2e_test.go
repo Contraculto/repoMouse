@@ -148,7 +148,9 @@ func (s *testServer) mustGit(env []string, dir string, args ...string) string {
 func (s *testServer) pushConfig(yaml string) {
 	s.t.Helper()
 	work := filepath.Join(s.home, "admin-work")
-	s.mustGit(nil, s.home, "clone", "-q", filepath.Join(s.reposDir, "admin.git"), work)
+	if _, err := os.Stat(filepath.Join(work, ".git")); err != nil {
+		s.mustGit(nil, s.home, "clone", "-q", filepath.Join(s.reposDir, "admin.git"), work)
+	}
 	if err := os.WriteFile(filepath.Join(work, "config.yaml"), []byte(yaml), 0644); err != nil {
 		s.t.Fatal(err)
 	}
@@ -198,9 +200,7 @@ func (s *testServer) pushDenied(user, repo, dir, refspec string, flags ...string
 
 func (s *testServer) workRepo(name string) string {
 	s.t.Helper()
-	dir := filepath.Join(s.home, name)
-	s.mustGit(nil, s.home, "init", "-q", "-b", "main", dir)
-	return dir
+	return s.workRepoOn(name, "main")
 }
 
 // commit writes a file, commits it and returns the new commit SHA.
@@ -217,6 +217,27 @@ func (s *testServer) commit(dir, file, content, msg string) string {
 func (s *testServer) remoteSHA(repo, ref string) string {
 	s.t.Helper()
 	return strings.TrimSpace(s.mustGit(nil, filepath.Join(s.reposDir, repo+".git"), "rev-parse", ref))
+}
+
+// headRef reports the bare repo's HEAD as stored on disk, e.g. "refs/heads/master".
+func (s *testServer) headRef(repo string) string {
+	s.t.Helper()
+	data, err := os.ReadFile(filepath.Join(s.reposDir, repo+".git", "HEAD"))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(data)), "ref: "))
+}
+
+// workRepoOn creates a work repo whose initial branch is branch. It avoids
+// `git init -b`, which needs git >= 2.28, so the suite also runs on the older
+// git shipped by long-lived servers (Debian 10/11-era, git 2.20–2.30).
+func (s *testServer) workRepoOn(name, branch string) string {
+	s.t.Helper()
+	dir := filepath.Join(s.home, name)
+	s.mustGit(nil, s.home, "init", "-q", dir)
+	s.mustGit(nil, dir, "symbolic-ref", "HEAD", "refs/heads/"+branch)
+	return dir
 }
 
 func (s *testServer) configYAML() string {
@@ -358,6 +379,106 @@ func TestE2E_readAndDeny(t *testing.T) {
 	// The admin repo is not in the config: admins get in, others do not.
 	if _, err := os.Stat(filepath.Join(s.reposDir, "nope.git")); err == nil {
 		t.Error("repo outside the config was created")
+	}
+}
+
+// TestE2E_renameRepo renames a repo through a config push: the bare repo moves
+// on disk, existing clones keep working through the old name, and the new name
+// is the canonical one.
+func TestE2E_renameRepo(t *testing.T) {
+	s := newTestServer(t)
+	s.pushConfig(s.configYAML())
+
+	work := s.workRepo("work")
+	head := s.commit(work, "a.txt", "a\n", "A")
+	s.pushOK("alice", "proj", work, "HEAD:refs/heads/main")
+
+	// Rename proj → renamed, keeping proj as a previous name.
+	s.pushConfig(`
+server:
+  repos_dir: ` + s.reposDir + `
+users:
+  alice:
+    admin: true
+    keys:
+      - "` + aliceKey + `"
+repos:
+  renamed:
+    previous_names: [proj]
+    rules:
+      - "RW+ = alice"
+`)
+
+	if _, err := os.Stat(filepath.Join(s.reposDir, "proj.git")); !os.IsNotExist(err) {
+		t.Fatal("old repo directory still exists after rename")
+	}
+	if got := s.remoteSHA("renamed", "refs/heads/main"); got != head {
+		t.Fatalf("renamed repo main = %s, want %s", got, head)
+	}
+
+	// The existing clone still points at the old URL: push and clone must work.
+	second := s.commit(work, "b.txt", "b\n", "B")
+	s.pushOK("alice", "proj", work, "HEAD:refs/heads/main")
+	if got := s.remoteSHA("renamed", "refs/heads/main"); got != second {
+		t.Errorf("push through old name did not reach renamed repo: main = %s, want %s", got, second)
+	}
+
+	dest := filepath.Join(s.home, "renamed-clone")
+	if out, err := s.git(s.clientEnv("alice", "git-upload-pack"), s.home,
+		"clone", "-q", s.remote("proj"), dest); err != nil {
+		t.Fatalf("clone through old name failed: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(s.mustGit(nil, dest, "rev-parse", "HEAD")); got != second {
+		t.Errorf("clone HEAD = %s, want %s", got, second)
+	}
+
+	// The new name is canonical for pushes too.
+	third := s.commit(work, "c.txt", "c\n", "C")
+	s.pushOK("alice", "renamed", work, "HEAD:refs/heads/main")
+	if got := s.remoteSHA("renamed", "refs/heads/main"); got != third {
+		t.Errorf("push to new name: main = %s, want %s", got, third)
+	}
+}
+
+// TestE2E_cloneChecksOutPushedDefaultBranch is the regression guard for the
+// dangling-HEAD bug: a project that pushes "master" into a repo created with
+// HEAD -> main used to clone with exit 0 and an empty checkout.
+func TestE2E_cloneChecksOutPushedDefaultBranch(t *testing.T) {
+	s := newTestServer(t)
+	s.pushConfig(s.configYAML())
+
+	work := s.workRepoOn("legacy-work", "master")
+	head := s.commit(work, "legacy.txt", "legacy\n", "legacy project")
+	s.pushOK("alice", "proj", work, "HEAD:refs/heads/master")
+
+	if got := s.headRef("proj"); got != "refs/heads/master" {
+		t.Fatalf("bare HEAD = %q, want refs/heads/master", got)
+	}
+
+	// The observable failure: clone succeeds but checks out nothing.
+	dest := filepath.Join(s.home, "legacy-clone")
+	if out, err := s.git(s.clientEnv("bob", "git-upload-pack"), s.home,
+		"clone", "-q", s.remote("proj"), dest); err != nil {
+		t.Fatalf("clone failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "legacy.txt")); err != nil {
+		t.Fatalf("clone checked out nothing: %v", err)
+	}
+	if got := strings.TrimSpace(s.mustGit(nil, dest, "rev-parse", "HEAD")); got != head {
+		t.Errorf("clone HEAD = %s, want %s", got, head)
+	}
+	if got := strings.TrimSpace(s.mustGit(nil, dest, "rev-parse", "--abbrev-ref", "HEAD")); got != "master" {
+		t.Errorf("clone branch = %s, want master", got)
+	}
+
+	// Pushing another branch must not move an established default.
+	second := s.commit(work, "more.txt", "more\n", "more")
+	s.pushOK("alice", "proj", work, "HEAD:refs/heads/topic")
+	if got := s.headRef("proj"); got != "refs/heads/master" {
+		t.Errorf("bare HEAD = %q after topic push, want refs/heads/master", got)
+	}
+	if got := s.remoteSHA("proj", "refs/heads/master"); got == second {
+		t.Errorf("master moved to the topic commit %s", second)
 	}
 }
 

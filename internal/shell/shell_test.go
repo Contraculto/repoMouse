@@ -338,3 +338,41 @@ func execGit(t *testing.T, args ...string) ([]byte, error) {
 	cmd := exec.Command(args[0], args[1:]...)
 	return cmd.CombinedOutput()
 }
+
+func TestRun_routesPreviousNameToCurrentRepo(t *testing.T) {
+	_, reposDir, cacheDir := setupTestHome(t)
+	writeCache(t, cacheDir, reposDir, `
+users:
+  alice:
+    keys:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID alice@laptop"
+repos:
+  newrepo:
+    previous_names: [oldrepo]
+    rules:
+      - "RW+ = alice"
+`)
+	repoPath := filepath.Join(reposDir, "newrepo.git")
+	if err := os.MkdirAll(repoPath, 0750); err != nil {
+		t.Fatal(err)
+	}
+
+	// An existing clone still points at the old name.
+	t.Setenv("SSH_ORIGINAL_COMMAND", "git-receive-pack 'oldrepo.git'")
+
+	gotBin, gotArgv, restore := captureExec(t)
+	defer restore()
+
+	if err := runChecks("alice"); err != nil {
+		t.Fatalf("runChecks returned error: %v", err)
+	}
+	if *gotBin == "" {
+		t.Fatal("execFunc was not called")
+	}
+	if len(*gotArgv) != 2 || (*gotArgv)[0] != "git-receive-pack" || (*gotArgv)[1] != repoPath {
+		t.Errorf("exec argv = %v, want [git-receive-pack %s]", *gotArgv, repoPath)
+	}
+	if got := os.Getenv("REPOMOUSE_REPO"); got != "newrepo" {
+		t.Errorf("REPOMOUSE_REPO = %q, want newrepo", got)
+	}
+}

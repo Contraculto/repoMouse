@@ -69,8 +69,9 @@ Config
  ├── ReposDir          where bare repos live on disk
  ├── Users             map[name → {admin bool, keys []string}]
  ├── Groups            map[name → []username]
- └── Repos             map[name → {Rules []Rule}]
-                                     └── Rule: {Perm, Principals[]string}
+ ├── Repos             map[name → {Rules []Rule, PreviousNames []string}]
+ │                                   └── Rule: {Perm, Principals[]string}
+ └── Aliases           map[previous name → current name]
 ```
 
 **Permissions** are an enum: `PermDeny (-) < PermRead (R) < PermWrite (RW) < PermForce (RW+)`.
@@ -78,6 +79,8 @@ Config
 **Rules** are stored as `"RW+ = alice @devs"` in YAML. `Parse()` splits on `=`, reads the permission token on the left, splits the right side into individual principals (usernames or `@groups`). Parsing fails fast on unknown permissions, missing `=`, or empty principals — config errors should be loud.
 
 Names and paths are validated in the same pass: usernames and groups are restricted to `[A-Za-z0-9._-]`, SSH keys must be single-line with a known algorithm, repo names may not contain `..` or absolute paths, `section.repos_dir` must be absolute (repo paths reach `git` as arguments), and `admin` is rejected as a repo name because that repo is reserved for the config.
+
+**Renames** are declared, not inferred: a repo lists the names it used to have under `previous_names`. `Parse()` validates those names like repo names, rejects `admin`, rejects a name that is already a current repo, and rejects the same alias on two repos — then fills `Aliases` (previous name → current name). `Config.CanonicalRepo()` follows the alias one level, so `shell` and `access.Check()` see the current name and an existing clone keeps working after a rename.
 
 **Two loading paths:**
 - `Load(adminRepoPath)` — reads `config.yaml` from the bare admin repo using `git show HEAD:config.yaml`. Used by `sync`.
@@ -133,7 +136,7 @@ The hot path. This runs on every single git operation.
    - `git-receive-pack 'repo.git'` (push)
    - `git receive-pack 'repo.git'` (alternate form)
 
-   It strips single/double quotes, leading slashes, and `.git` suffix to get a clean repo name. Upload-pack maps to `OpRead`, receive-pack maps to `OpWrite`.
+   It strips single/double quotes, leading slashes, and `.git` suffix to get a clean repo name. Upload-pack maps to `OpRead`, receive-pack maps to `OpWrite`. If the name is a `previous_names` entry of another repo, it is replaced with the current name, so old clone URLs route to the renamed repo.
 
 3. Load the config cache from `~/.repomouse/config.yaml`.
 
@@ -173,6 +176,16 @@ For each ref:
 
 If the user doesn't have `OpForce` permission and a force push is detected, print an error and `os.Exit(1)`. A non-zero exit from pre-receive aborts the entire push. Git never writes the new objects to the repo.
 
+Once every check passes, the hook repairs an **unborn `HEAD`**. A repo created by `sync` starts as `HEAD -> refs/heads/main`; push a `master` project into it and `HEAD` points at a branch that does not exist. `git clone` of such a repo exits 0 and checks out nothing, warning only on stderr — invisible to existing checkouts, fatal on a fresh clone (CI, new machine). On the repository's first push the branch being pushed wins; afterwards `main`, then `master`, then the most recently committed branch wins, so an established default is never moved by pushing a topic branch. This is best effort: a cosmetic ref must never reject a valid push.
+
+The repair writes `HEAD` itself (temp file + rename) instead of calling `git symbolic-ref`: receive-pack runs hooks inside its object quarantine, where git refuses **any** ref update with "ref updates forbidden inside quarantine environment", so a `symbolic-ref` there fails silently and the heal never happens.
+
+---
+
+### `internal/repo/head.go`
+
+The HEAD maintenance shared by `sync` and the pre-receive hook: `SymbolicHEAD` (branch `HEAD` points at, or detached), `HealHEAD` (repoint an unborn `HEAD`, writing `HEAD` directly so it also works inside receive-pack's quarantine), and the branch-name validation applied before a client-supplied branch name is written into a ref. Unit tests cover first push, `main`/`master` preference, deleted defaults, detached `HEAD`, hostile branch names, and the quarantine environment.
+
 ---
 
 ### `internal/admin/sync.go`
@@ -188,13 +201,16 @@ exec repomouse sync
 
 1. Shell out to `git -C /home/mouse/repos/admin.git show HEAD:config.yaml` to get the raw YAML bytes.
 2. Parse them to validate — if the config is broken, fail loudly before touching anything.
-3. Write the raw bytes to `~/.repomouse/config.yaml` (the cache). This is what `shell` and `pre-receive` read on every connection.
-4. Rebuild `~/.ssh/authorized_keys`. Iterate all users sorted alphabetically (for deterministic diffs), generate one line per key with `command="<exe> shell <username>"`, `restrict,no-pty`, and a trailing `repoMouse:<username>` tag in the key's comment field. Only lines repoMouse wrote are replaced — the tag identifies them (older, untagged lines are recognized by their forced command pointing at the `repomouse` binary), everything else in the file is preserved verbatim.
-5. Resolve `os.Executable()` and `filepath.EvalSymlinks()` to get the real binary path — important if repomouse is symlinked from `/usr/local/bin`.
-6. Walk all repos in config. For each one that doesn't exist on disk, call `git init --bare` then `git symbolic-ref HEAD refs/heads/main` (so new clones default to the main branch), then install the `pre-receive` hook with an atomic rename.
+3. Apply renames. For every repo with `previous_names`, plan the moves first: exactly one old name may exist on disk, and the current path must not exist yet. Any ambiguity (both paths, or two old names) aborts the whole sync before the cache is touched, so the server keeps the previous working config. When the plan is clean, each old bare repo is `os.Rename`d to its current name (creating parent dirs for nested names) — history, hooks and all.
+4. Write the raw bytes to `~/.repomouse/config.yaml` (the cache). This is what `shell` and `pre-receive` read on every connection.
+5. Rebuild `~/.ssh/authorized_keys`. Iterate all users sorted alphabetically (for deterministic diffs), generate one line per key with `command="<exe> shell <username>"`, `restrict,no-pty`, and a trailing `repoMouse:<username>` tag in the key's comment field. Only lines repoMouse wrote are replaced — the tag identifies them (older, untagged lines are recognized by their forced command pointing at the `repomouse` binary), everything else in the file is preserved verbatim.
+6. Resolve `os.Executable()` and `filepath.EvalSymlinks()` to get the real binary path — important if repomouse is symlinked from `/usr/local/bin`.
+7. Walk all repos in config. For each one that doesn't exist on disk, call `git init --bare` then `git symbolic-ref HEAD refs/heads/main` as a **placeholder** default (so the result does not depend on the server's `init.defaultBranch`), then install the `pre-receive` hook with an atomic rename. The placeholder stays until the first push, which points `HEAD` at the branch actually pushed (see `internal/repo/head.go`).
+8. For repos that already exist, repair an unborn `HEAD` left behind by an older binary or an earlier `master` push. Reported on stderr but never fatal: `sync` runs in a post-receive hook, where a non-zero exit turns into a confusing push failure.
 
-The key property: **sync is idempotent**. Running it twice changes nothing. Existing repos are not touched, and unmanaged `authorized_keys` lines survive every run. The file is written to a temp file in `~/.ssh` and renamed into place, so a crash cannot leave a truncated `authorized_keys` (which would lock everyone out).
+The key property: **sync is idempotent**. Running it twice changes nothing, and it never touches the contents of a healthy repo — the only moves it makes are a declared rename and repointing an unborn `HEAD`. Unmanaged `authorized_keys` lines survive every run. The file is written to a temp file in `~/.ssh` and renamed into place, so a crash cannot leave a truncated `authorized_keys` (which would lock everyone out).
 
+---
 ---
 
 ### `internal/admin/setup.go`
@@ -236,7 +252,7 @@ git push origin main
                                                                     └── git runs pre-receive hook
                                                                           └── repomouse pre-receive rodrigo
                                                                                 └── reads stdin refs
-                                                                                      └── all fast-forward → exit 0
+                                                                                      └── checks pass; repair unborn HEAD → exit 0
                                                                                             └── git writes objects
                                                                                                   └── push succeeds
 ```
@@ -251,7 +267,7 @@ git push origin main   (admin clone)
                     └── git runs post-receive hook
                           └── repomouse sync
                                 └── reads new config.yaml from admin.git HEAD
-                                      └── writes cache, rebuilds authorized_keys, creates new repos
+                                      └── writes cache, rebuilds authorized_keys, creates new repos, repairs an unborn HEAD
                                             └── "sync complete"
 ```
 

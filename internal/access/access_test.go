@@ -158,3 +158,15 @@ repos:
 		t.Error("bob should have RW on proj via @all")
 	}
 }
+
+func TestCheck_resolvesPreviousNames(t *testing.T) {
+	cfg := makeConfig()
+	cfg.Aliases = map[string]string{"oldproj": "proj"}
+
+	if !Check(cfg, "alice", "oldproj", OpForce) {
+		t.Error("alice should have her proj rights through the old alias")
+	}
+	if Check(cfg, "carol", "oldproj", OpWrite) {
+		t.Error("write through an alias must still obey the rules")
+	}
+}

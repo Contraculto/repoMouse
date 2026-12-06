@@ -184,6 +184,62 @@ func TestRunChecks_newRefAllowed(t *testing.T) {
 	}
 }
 
+// The bug this guards: a repo created by `sync` has HEAD -> refs/heads/main.
+// Its first push of a "master" project used to leave HEAD dangling, so `git
+// clone` exited 0 while checking out nothing.
+func TestRunChecks_healsUnbornHeadOnFirstPush(t *testing.T) {
+	repoPath := filepath.Join(t.TempDir(), "myrepo.git")
+	if err := os.MkdirAll(repoPath, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "--bare", repoPath).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "symbolic-ref", "HEAD", "refs/heads/main").CombinedOutput(); err != nil {
+		t.Fatalf("symbolic-ref: %v\n%s", err, out)
+	}
+
+	home := t.TempDir()
+	writeCache(t, home, filepath.Dir(repoPath))
+	t.Setenv("HOME", home)
+	t.Setenv("REPOMOUSE_REPO", "myrepo")
+
+	newSHA := strings.Repeat("a", 40)
+	if err := runChecks("bob", feed(zeroSHA, newSHA, "refs/heads/master")); err != nil {
+		t.Fatalf("first push denied: %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Join(repoPath, "HEAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(data)); got != "ref: refs/heads/master" {
+		t.Errorf("HEAD = %q, want ref: refs/heads/master", got)
+	}
+}
+
+// An existing default branch must not be hijacked by pushing a topic branch.
+func TestRunChecks_doesNotHijackExistingDefaultBranch(t *testing.T) {
+	repoPath, _, _ := makeRepo(t)
+	home := t.TempDir()
+	writeCache(t, home, filepath.Dir(repoPath))
+	t.Setenv("HOME", home)
+	t.Setenv("REPOMOUSE_REPO", "myrepo")
+
+	newSHA := strings.Repeat("b", 40)
+	if err := runChecks("bob", feed(zeroSHA, newSHA, "refs/heads/topic2")); err != nil {
+		t.Fatalf("new ref should be allowed: %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Join(repoPath, "HEAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(data)); got != "ref: refs/heads/main" {
+		t.Errorf("HEAD = %q, want ref: refs/heads/main", got)
+	}
+}
+
 func TestRunChecks_adminRepoForcePushAllowedForAdmin(t *testing.T) {
 	repoPath, mainSHA, topicSHA := makeRepo(t)
 	home := t.TempDir()

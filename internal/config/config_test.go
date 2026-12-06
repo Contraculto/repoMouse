@@ -302,3 +302,77 @@ func TestParse_rejectsRelativeReposDir(t *testing.T) {
 		t.Errorf("repos_dir = %q, want /srv/repos", cfg.ReposDir)
 	}
 }
+
+func TestParse_previousNamesBecomeAliases(t *testing.T) {
+	cfg, err := Parse([]byte(`
+server:
+  repos_dir: /srv/repos
+repos:
+  newname:
+    previous_names:
+      - oldname
+      - older/name
+    rules:
+      - "R = @all"
+  other:
+    rules:
+      - "R = @all"
+`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got := cfg.Repos["newname"].PreviousNames; len(got) != 2 || got[0] != "oldname" || got[1] != "older/name" {
+		t.Errorf("PreviousNames = %v, want [oldname older/name]", got)
+	}
+	for old, want := range map[string]string{"oldname": "newname", "older/name": "newname", "other": "other", "nope": "nope"} {
+		if got := cfg.CanonicalRepo(old); got != want {
+			t.Errorf("CanonicalRepo(%q) = %q, want %q", old, got, want)
+		}
+	}
+}
+
+func TestParse_rejectsInvalidPreviousNames(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "unsafe name",
+			yaml: "repos:\n  a:\n    previous_names: [\"../escape\"]\n",
+			want: "previous name",
+		},
+		{
+			name: "reserved admin",
+			yaml: "repos:\n  a:\n    previous_names: [admin]\n",
+			want: "reserved",
+		},
+		{
+			name: "current name",
+			yaml: "repos:\n  a:\n    previous_names: [a]\n",
+			want: "current name",
+		},
+		{
+			name: "another repository",
+			yaml: "repos:\n  a:\n    previous_names: [b]\n  b:\n    rules:\n      - \"R = @all\"\n",
+			want: "also a repository",
+		},
+		{
+			name: "shared alias",
+			yaml: "repos:\n  a:\n    previous_names: [old]\n  b:\n    previous_names: [old]\n",
+			want: "already lists",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(tt.yaml))
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error %q does not contain %q", err, tt.want)
+			}
+		})
+	}
+}

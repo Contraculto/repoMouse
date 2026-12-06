@@ -60,6 +60,8 @@ sudo -u mouse repomouse setup --admin-user yourname --admin-key "ssh-ed25519 AAA
 
 This initializes `~/repos/admin.git` with a starter `config.yaml`, installs the post-receive hook, and writes the first `authorized_keys`. Output tells you where to go next.
 
+Then `git clone mouse@yourserver.com:reponame`.
+
 ## Configuration
 
 Clone the admin repo and edit `config.yaml`:
@@ -117,6 +119,28 @@ Rules are checked top-to-bottom. The first rule that matches the user wins. If n
 A `-` rule explicitly denies the principal and stops rule evaluation for them.
 
 Principals can be a username, a `@group` name, or `@all`.
+
+### Renaming a repository
+
+Rename the key under `repos:` and list its old name under `previous_names`:
+
+```yaml
+repos:
+  myproject:
+    previous_names: [old-project]   # name the repo used to have
+    rules:
+      - RW+ = alice
+```
+
+On the next `sync` the bare repo is moved from `old-project.git` to
+`myproject.git`, history and hooks included. The old name keeps working as an
+alias, so existing clones can push and pull without touching their remote;
+remove it from `previous_names` (and re-point the remotes) when you want the old
+name to stop working.
+
+`sync` never guesses. If both the old and the new directory already exist, or two
+listed previous names exist on disk, the sync fails and leaves both untouched —
+merge or delete one by hand, then run `sync` again (`sudo -u mouse repomouse sync`).
 
 ### Admin access
 

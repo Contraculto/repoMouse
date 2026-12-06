@@ -19,6 +19,7 @@ const (
 // Rules are evaluated in order; the first matching rule wins.
 // If no rule matches, access is denied.
 func Check(cfg *config.Config, username, repoName string, op Op) bool {
+	repoName = cfg.CanonicalRepo(repoName)
 	repo, ok := cfg.Repos[repoName]
 	if !ok {
 		return false

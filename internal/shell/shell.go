@@ -44,6 +44,10 @@ func runChecks(username string) error {
 		return err
 	}
 
+	// A repo listed under another repo's previous_names is an alias: route the
+	// session to the current name so existing clones keep working after a rename.
+	repoName = cfg.CanonicalRepo(repoName)
+
 	if !access.CheckRepo(cfg, username, repoName, op) {
 		return fmt.Errorf("access denied: %s %q", opName(op), repoName)
 	}
