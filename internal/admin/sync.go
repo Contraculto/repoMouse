@@ -15,6 +15,17 @@ import (
 // Sync reads the config from the admin repo, writes the cache, rebuilds
 // authorized_keys, and creates any repos defined in config that don't exist yet.
 func Sync() error {
+	if err := syncOnce(); err != nil {
+		// post-receive cannot fail a push, so the message is the only signal the
+		// pusher gets. Say what it means: the server is still on the old config.
+		fmt.Fprintln(os.Stderr, "repoMouse: sync failed, the server is still on the previous config.yaml")
+		fmt.Fprintln(os.Stderr, "repoMouse: fix config.yaml and push again, or run `repomouse check` to see why")
+		return err
+	}
+	return nil
+}
+
+func syncOnce() error {
 	adminPath, err := config.AdminRepoPath()
 	if err != nil {
 		return err

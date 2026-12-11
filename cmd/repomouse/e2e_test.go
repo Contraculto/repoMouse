@@ -519,3 +519,83 @@ func TestE2E_cli(t *testing.T) {
 		})
 	}
 }
+
+// TestE2E_brokenConfigRejected is the regression test for the bug that motivated
+// the pre-receive check: a config.yaml that does not parse used to be accepted,
+// sync failed in post-receive, git ignored the exit code, and every later push
+// said "access denied" while the server kept the old config.
+func TestE2E_brokenConfigRejected(t *testing.T) {
+	s := newTestServer(t)
+	s.pushConfig(s.configYAML())
+
+	work := filepath.Join(s.home, "admin-work")
+	good, err := os.ReadFile(filepath.Join(work, "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same file plus a second `proj:` block: valid for Ruby's YAML, fatal for
+	// the server's parser.
+	broken := string(good) + "\n  proj:\n    rules:\n      - \"RW = bob\"\n"
+	if err := os.WriteFile(filepath.Join(work, "config.yaml"), []byte(broken), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s.mustGit(nil, work, "add", "config.yaml")
+	s.mustGit(nil, work, "commit", "-q", "-m", "broken config")
+
+	out, err := s.git([]string{"REPOMOUSE_USER=alice"}, work, "push", "-q", "origin", "HEAD:main")
+	if err == nil {
+		t.Fatalf("push with a duplicate repo key was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "already defined") {
+		t.Errorf("rejection does not explain the duplicate key:\n%s", out)
+	}
+
+	// The server keeps the last config it could apply.
+	cache, err := os.ReadFile(filepath.Join(s.home, ".repomouse", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cache), "RW = bob") {
+		t.Errorf("rejected config reached the cache:\n%s", cache)
+	}
+
+	// And the push is refused, so HEAD did not move.
+	adminHead := s.remoteSHA("admin", "refs/heads/main")
+	if strings.Contains(s.mustGit(nil, filepath.Join(s.reposDir, "admin.git"), "show", adminHead+":config.yaml"), "RW = bob") {
+		t.Error("rejected commit is in the admin repo history")
+	}
+}
+
+// TestE2E_checkCommand covers the operator command: the same validation the hook
+// runs, available on demand.
+func TestE2E_checkCommand(t *testing.T) {
+	s := newTestServer(t)
+
+	if out, err := s.cli(nil, "check"); err != nil {
+		t.Fatalf("check on the initial config failed: %v\n%s", err, out)
+	}
+
+	adminPath := filepath.Join(s.reposDir, "admin.git")
+	// Write a broken config straight into the object store: `check` must refuse
+	// a revision that would make sync fail, whether or not it was pushed.
+	work := filepath.Join(s.home, "check-work")
+	s.mustGit(nil, s.home, "clone", "-q", adminPath, work)
+	s.mustGit(nil, work, "checkout", "-q", "main")
+	if err := os.WriteFile(filepath.Join(work, "config.yaml"), []byte(s.configYAML()+"\n  proj:\n    rules:\n      - \"RW = bob\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s.mustGit(nil, work, "add", "config.yaml")
+	s.mustGit(nil, work, "commit", "-q", "-m", "broken")
+	badSHA := strings.TrimSpace(s.mustGit(nil, work, "rev-parse", "HEAD"))
+	// A tag, not a branch: only refs/heads are validated by the hook, which is
+	// also true of the real config (sync reads the admin repo's HEAD).
+	s.mustGit(nil, work, "push", "-q", adminPath, "HEAD:refs/tags/broken-check")
+
+	out, err := s.cli(nil, "check", badSHA)
+	if err == nil {
+		t.Fatalf("check accepted a broken config:\n%s", out)
+	}
+	if !strings.Contains(out, "already defined") {
+		t.Errorf("check output does not name the duplicate key:\n%s", out)
+	}
+}

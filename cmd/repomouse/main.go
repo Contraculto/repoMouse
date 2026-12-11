@@ -14,6 +14,7 @@ const usage = `repoMouse - Mini mousey GIT repos for everymouse
 Commands:
   setup --admin-user NAME --admin-key "ssh-..."   one-time server initialization
   sync                                            rebuild authorized_keys and ensure repos exist
+  check [REV]                                     validate config.yaml at REV (default HEAD) without applying it
   repair-hooks                                    rewrite repo hooks to point to current binary
   shell <username>                                handle a git SSH session (used in authorized_keys)
   pre-receive <username>                          pre-receive hook: enforce RW vs RW+ (force push)
@@ -47,6 +48,12 @@ func main() {
 		err = prereceive.Run(os.Args[2])
 	case "sync":
 		err = admin.Sync()
+	case "check":
+		rev := "HEAD"
+		if len(os.Args) >= 3 {
+			rev = os.Args[2]
+		}
+		err = admin.Check(rev)
 	case "repair-hooks":
 		err = admin.RepairHooks()
 	case "setup":

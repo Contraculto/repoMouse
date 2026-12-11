@@ -12,7 +12,7 @@ You can have multiple users or groups with different levels of permission to eac
 
 ## How it works
 
-repoMouse uses OpenSSH for authentication — no built-in SSH server to audit or patch. Each user's public key is written into a system user's `authorized_keys` with a forced command (`repomouse shell <username>`). When you `git push`, OpenSSH handles the connection, repomouse checks permissions against the config, then hands off to the real git command.
+repoMouse uses OpenSSH for authentication, so there is no built-in SSH server to audit or patch. Each user's public key is written into a system user's `authorized_keys` with a forced command (`repomouse shell <username>`). When you `git push`, OpenSSH handles the connection, repomouse checks permissions against the config, then hands off to the real git command.
 
 ```
 you                     server (OpenSSH)           repomouse
@@ -34,7 +34,7 @@ you                     server (OpenSSH)           repomouse
 
 ### Build and deploy
 
-Use the deploy script — it builds a static binary, copies it to the server and
+Use the deploy script: it builds a static binary, copies it to the server and
 verifies it runs:
 
 ```bash
@@ -76,7 +76,7 @@ git push   # changes apply immediately via post-receive hook
 ### config.yaml
 
 `server.repos_dir` must be an absolute path (defaults to `$HOME/repos`). Repo
-names are validated — no `..`, no absolute paths — and `admin` is reserved for
+names are validated (no `..`, no absolute paths) and `admin` is reserved for
 the config repo.
 
 ```yaml
@@ -148,7 +148,7 @@ Users with `admin: true` have implicit `RW+` on the `admin` repo. All other repo
 
 ### managed keys
 
-`sync` owns only the `authorized_keys` lines it wrote — they end with a
+`sync` owns only the `authorized_keys` lines it wrote: they end with a
 `repoMouse:<username>` tag. Any other line in that file (your own login key,
 keys for other tools) is left alone, so repoMouse can share the account. The
 file is replaced atomically, so a crash cannot leave a truncated
@@ -159,6 +159,7 @@ file is replaced atomically, so a crash cannot leave a truncated
 ```
 repomouse setup --admin-user NAME --admin-key "ssh-..."   one-time server initialization
 repomouse sync                                            rebuild authorized_keys and ensure repos exist
+repomouse check [REV]                                     validate config.yaml at REV (default HEAD)
 repomouse repair-hooks                                    repoint repo hooks at the current binary
 repomouse shell <username>                                handle a git SSH session (used in authorized_keys)
 repomouse pre-receive <username>                          pre-receive hook: enforce RW vs RW+ (force push)
@@ -166,6 +167,21 @@ repomouse pre-receive <username>                          pre-receive hook: enfo
 
 `sync` runs automatically on every push to the `admin` repo. Run `repair-hooks`
 after moving the binary to a different path.
+
+A push that changes `config.yaml` is validated in `pre-receive`, before the ref
+moves. If the file does not parse, the push is rejected and the server keeps the
+config it was already running. The usual cause is a mapping key written twice:
+Ruby and Python YAML loaders accept that silently, and they keep the last one.
+
+```
+remote: repoMouse: config.yaml rejected, the previous config stays in effect:
+remote:   parsing config: yaml: unmarshal errors:
+remote:   line 142: mapping key "nevada" already defined at line 58
+remote: fix config.yaml and push again
+```
+
+`repomouse check` runs the same validation on demand, against `HEAD` or any
+commit that is already in the admin repo.
 
 ## Inspiration
 

@@ -401,9 +401,17 @@ func isKnownKeyAlgorithm(algo string) bool {
 
 // ReadRaw extracts config.yaml from HEAD of the admin bare repo.
 func ReadRaw(adminRepoPath string) ([]byte, error) {
-	out, err := exec.Command("git", "-C", adminRepoPath, "show", "HEAD:config.yaml").Output()
+	return ReadAt(adminRepoPath, "HEAD", "config.yaml")
+}
+
+// ReadAt extracts a file from one revision of a bare repo. rev may be any
+// commit-ish `git show` accepts, including a SHA that only exists inside
+// receive-pack's quarantine, which is how a pre-receive hook sees the config
+// that is about to land.
+func ReadAt(repoPath, rev, path string) ([]byte, error) {
+	out, err := exec.Command("git", "-C", repoPath, "show", rev+":"+path).Output()
 	if err != nil {
-		return nil, fmt.Errorf("reading config from %s: %w", adminRepoPath, err)
+		return nil, fmt.Errorf("reading %s at %s from %s: %w", path, rev, repoPath, err)
 	}
 	return out, nil
 }

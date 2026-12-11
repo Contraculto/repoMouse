@@ -6,9 +6,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"contraculto.com/repomouse/internal/access"
+	"contraculto.com/repomouse/internal/admin"
 	"contraculto.com/repomouse/internal/config"
 	"contraculto.com/repomouse/internal/repo"
 )
@@ -60,8 +62,15 @@ func Run(username string) error {
 // call it without terminating the process.
 func runChecks(username string, stdin io.Reader) error {
 	repoName := os.Getenv("REPOMOUSE_REPO")
+	local := username == ""
 	if repoName == "" {
-		return fmt.Errorf("REPOMOUSE_REPO not set — hook misconfigured")
+		// A local push (git as the repo owner, no SSH session) gets no
+		// REPOMOUSE_REPO from the shell wrapper. Derive it from the bare repo the
+		// hook runs in instead of rejecting the push outright.
+		repoName = repoNameFromCwd()
+		if repoName == "" {
+			return fmt.Errorf("cannot tell which repository this hook runs for (REPOMOUSE_REPO unset)")
+		}
 	}
 	if err := config.ValidateRepoName(repoName); err != nil {
 		return fmt.Errorf("invalid REPOMOUSE_REPO: %w", err)
@@ -100,6 +109,12 @@ func runChecks(username string, stdin io.Reader) error {
 			continue
 		}
 
+		// With no SSH user there is nobody to check against: a local push already
+		// required shell access as the user who owns the repos.
+		if local {
+			continue
+		}
+
 		if !access.CheckRepo(cfg, username, repoName, access.OpForce) {
 			return fmt.Errorf("%s: force push to %s denied for %q", repoName, refname, username)
 		}
@@ -108,9 +123,48 @@ func runChecks(username string, stdin io.Reader) error {
 		return err
 	}
 
+	if repoName == config.AdminRepoName {
+		if err := checkAdminConfig(repoPath, updates); err != nil {
+			return err
+		}
+	}
+
 	// Everything above passed, so the refs are about to exist: repair HEAD now.
 	healDefaultBranch(repoPath, updates)
 	return nil
+}
+
+// checkAdminConfig validates config.yaml in a push to the admin repo before the
+// ref moves.
+//
+// Without it a broken config lands, sync fails in post-receive (where git
+// ignores the exit code), and the server keeps serving the previous config: the
+// next `git push` to a repo added by that config says "access denied", which
+// reads like a permissions problem and not like a typo in the config.
+func checkAdminConfig(repoPath string, updates []refUpdate) error {
+	for _, u := range updates {
+		if isZeroSHA(u.newSHA) || !strings.HasPrefix(u.refname, headsPrefix) {
+			continue
+		}
+		if err := admin.CheckAt(repoPath, u.newSHA); err != nil {
+			return fmt.Errorf("config.yaml rejected, the previous config stays in effect:\n  %v\nfix config.yaml and push again", err)
+		}
+	}
+	return nil
+}
+
+// repoNameFromCwd names the repository from the directory the hook runs in:
+// receive-pack runs hooks with the bare repo as its working directory.
+func repoNameFromCwd() string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	name := strings.TrimSuffix(filepath.Base(wd), ".git")
+	if err := config.ValidateRepoName(name); err != nil {
+		return ""
+	}
+	return name
 }
 
 // healDefaultBranch points an unborn HEAD at a branch that exists — or, on a

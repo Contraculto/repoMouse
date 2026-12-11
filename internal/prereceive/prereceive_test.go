@@ -75,6 +75,33 @@ func makeRepo(t *testing.T) (repoPath, mainSHA, topicSHA string) {
 	return repoPath, mainSHA, topicSHA
 }
 
+// validAdminConfig is a minimal config.yaml that parses: what a legitimate
+// push to the admin repo carries.
+const validAdminConfig = `server:
+  repos_dir: /home/mouse/repos
+users:
+  alice:
+    admin: true
+    keys:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID alice@laptop"
+repos:
+  myrepo:
+    rules:
+      - RW+ = alice
+`
+
+// makeAdminRepo is makeRepo under the name the pre-receive hook resolves for the
+// admin repo ("admin.git"), so the config check can read the pushed commits.
+func makeAdminRepo(t *testing.T) (repoPath, mainSHA, topicSHA string) {
+	t.Helper()
+	created, mainSHA, topicSHA := makeRepo(t)
+	repoPath = filepath.Join(filepath.Dir(created), "admin.git")
+	if err := os.Rename(created, repoPath); err != nil {
+		t.Fatal(err)
+	}
+	return repoPath, mainSHA, topicSHA
+}
+
 func writeCache(t *testing.T, home, reposDir string) {
 	t.Helper()
 	writeCacheAdmin(t, home, reposDir, "false")
@@ -240,16 +267,42 @@ func TestRunChecks_doesNotHijackExistingDefaultBranch(t *testing.T) {
 	}
 }
 
-func TestRunChecks_adminRepoForcePushAllowedForAdmin(t *testing.T) {
-	repoPath, mainSHA, topicSHA := makeRepo(t)
+// commitConfig writes config.yaml as a new commit on top of parent, straight
+// through plumbing: the pre-receive check reads the file from the object store,
+// so the fixture only needs the blob/tree/commit to exist in the repo.
+func commitConfig(t *testing.T, repoPath, parent, content string) string {
+	t.Helper()
+	run := func(stdin string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(args[0], args[1:]...)
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	blob := run(content, "git", "-C", repoPath, "hash-object", "-w", "--stdin")
+	tree := run("100644 blob "+blob+"\tconfig.yaml\n", "git", "-C", repoPath, "mktree")
+	return run("", "git", "-C", repoPath, "commit-tree", tree, "-p", parent, "-m", "config")
+}
+
+func TestRunChecks_adminForcePushAllowedForAdmin(t *testing.T) {
+	repoPath, mainSHA, topicSHA := makeAdminRepo(t)
 	home := t.TempDir()
 	writeCacheAdmin(t, home, filepath.Dir(repoPath), "true")
 	t.Setenv("HOME", home)
 	t.Setenv("REPOMOUSE_REPO", "admin")
 
+	// The committed config.yaml is what a real push to admin carries; the check
+	// reads it from the pushed commit, not from the cache.
+	newSHA := commitConfig(t, repoPath, mainSHA, validAdminConfig)
+
 	// The admin repo is not listed in config; admins get implicit RW+ on it,
 	// including in the pre-receive hook that repair-hooks installs there.
-	if err := runChecks("alice", feed(topicSHA, mainSHA, "refs/heads/main")); err != nil {
+	if err := runChecks("alice", feed(topicSHA, newSHA, "refs/heads/main")); err != nil {
 		t.Fatalf("admin force push on admin repo should be allowed: %v", err)
 	}
 }
@@ -292,5 +345,43 @@ func TestRunChecks_rejectsUnsafeRepoEnv(t *testing.T) {
 
 	if err := runChecks("bob", feed(zeroSHA, strings.Repeat("a", 40), "refs/heads/main")); err == nil {
 		t.Fatal("path traversal in REPOMOUSE_REPO should be rejected")
+	}
+}
+
+// A config push that would break sync is rejected before the ref moves: the
+// server keeps running the previous config and the pusher sees an error.
+func TestRunChecks_adminBrokenConfigRejected(t *testing.T) {
+	repoPath, mainSHA, _ := makeAdminRepo(t)
+	home := t.TempDir()
+	writeCacheAdmin(t, home, filepath.Dir(repoPath), "true")
+	t.Setenv("HOME", home)
+	t.Setenv("REPOMOUSE_REPO", "admin")
+
+	duplicated := validAdminConfig + "  myrepo:\n    rules:\n      - RW = bob\n"
+	newSHA := commitConfig(t, repoPath, mainSHA, duplicated)
+
+	err := runChecks("alice", feed(mainSHA, newSHA, "refs/heads/main"))
+	if err == nil {
+		t.Fatal("push with a duplicate repo key was accepted")
+	}
+	if !strings.Contains(err.Error(), "already defined") {
+		t.Errorf("error does not name the duplicate key: %v", err)
+	}
+	if !strings.Contains(err.Error(), "previous config stays in effect") {
+		t.Errorf("error does not say the old config survives: %v", err)
+	}
+}
+
+// A new repo added by the config must be valid too, not just the ACLs.
+func TestRunChecks_adminMissingConfigRejected(t *testing.T) {
+	repoPath, mainSHA, _ := makeAdminRepo(t)
+	home := t.TempDir()
+	writeCacheAdmin(t, home, filepath.Dir(repoPath), "true")
+	t.Setenv("HOME", home)
+	t.Setenv("REPOMOUSE_REPO", "admin")
+
+	// makeRepo's commits carry no config.yaml at all.
+	if err := runChecks("alice", feed(mainSHA, mainSHA, "refs/heads/main")); err == nil {
+		t.Fatal("push without config.yaml was accepted")
 	}
 }

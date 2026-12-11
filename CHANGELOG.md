@@ -6,6 +6,25 @@ All notable changes to repoMouse are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `repomouse check [REV]` parses and validates `config.yaml` from a revision of
+  the admin repo without applying it.
+
+### Fixed
+
+- A broken `config.yaml` is no longer accepted. The admin repo had no
+  `pre-receive` hook, so an invalid file landed, `sync` failed in `post-receive`
+  (git ignores the exit code there) and the server kept running the previous
+  config: a repo added by that config was never created, and the next push to it
+  answered "access denied", which reads like a permissions problem.
+- `sync` now says that a failure leaves the previous config in effect, since
+  `post-receive` cannot fail the push.
+- Local pushes (no `REPOMOUSE_REPO`, e.g. `git push /srv/repos/x.git`) derive the
+  repo name from the hook's working directory instead of being rejected, and
+  skip the user checks that only make sense over SSH. Config validation still
+  runs for them.
+
 ## [1.2.0] - 2026-12-06
 
 ### Added

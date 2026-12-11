@@ -61,6 +61,15 @@ func Setup(args []string) error {
 	}
 	fmt.Fprintln(os.Stderr, "repoMouse: committed initial config.yaml")
 
+	// pre-receive hook: validates config.yaml before a push lands. Every other
+	// repo gets one from ensureRepos; the admin repo is created here, so it needs
+	// its own, or a broken config is accepted and then silently never applied.
+	// Installed after the first commit because the hook fires on that push too.
+	prePath := filepath.Join(adminPath, "hooks", "pre-receive")
+	if err := writeFileAtomic(prePath, []byte(buildPreReceiveHook(exePath)), 0755); err != nil {
+		return fmt.Errorf("installing pre-receive hook: %w", err)
+	}
+
 	if err := Sync(); err != nil {
 		return fmt.Errorf("initial sync: %w", err)
 	}
