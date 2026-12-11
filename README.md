@@ -159,7 +159,8 @@ file is replaced atomically, so a crash cannot leave a truncated
 ```
 repomouse setup --admin-user NAME --admin-key "ssh-..."   one-time server initialization
 repomouse sync                                            rebuild authorized_keys and ensure repos exist
-repomouse check [REV]                                     validate config.yaml at REV (default HEAD)
+repomouse check [REV]                                     validate the admin repo's config.yaml at REV
+repomouse check --file PATH                               validate a config.yaml on disk, same parser
 repomouse repair-hooks                                    repoint repo hooks at the current binary
 repomouse shell <username>                                handle a git SSH session (used in authorized_keys)
 repomouse pre-receive <username>                          pre-receive hook: enforce RW vs RW+ (force push)
@@ -181,7 +182,9 @@ remote: fix config.yaml and push again
 ```
 
 `repomouse check` runs the same validation on demand, against `HEAD` or any
-commit that is already in the admin repo.
+commit that is already in the admin repo. With `--file` it validates a path on
+disk, which is how a repository gate can check its own `config.yaml` before
+anything is pushed.
 
 ## Inspiration
 

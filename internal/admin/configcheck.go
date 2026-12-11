@@ -25,6 +25,23 @@ func Check(rev string) error {
 	return nil
 }
 
+// CheckFile parses and validates a config.yaml on disk. It runs the same
+// config.Parse the server uses, so a local gate cannot disagree with the push:
+// a second YAML loader is a second opinion that drifts. Ruby's and Python's
+// loaders, for instance, accept a duplicate mapping key and keep the last one,
+// while the server refuses the file.
+func CheckFile(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if _, err := config.Parse(data); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	fmt.Fprintf(os.Stderr, "repoMouse: %s is valid\n", path)
+	return nil
+}
+
 // CheckAt parses and validates config.yaml from a revision of a bare admin repo.
 //
 // It reads the blob with git instead of the working tree because a pre-receive

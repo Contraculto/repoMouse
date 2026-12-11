@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"contraculto.com/repomouse/internal/admin"
 	"contraculto.com/repomouse/internal/prereceive"
@@ -14,7 +15,8 @@ const usage = `repoMouse - Mini mousey GIT repos for everymouse
 Commands:
   setup --admin-user NAME --admin-key "ssh-..."   one-time server initialization
   sync                                            rebuild authorized_keys and ensure repos exist
-  check [REV]                                     validate config.yaml at REV (default HEAD) without applying it
+  check [REV]                                     validate the admin repo's config.yaml at REV (default HEAD)
+  check --file PATH                               validate a config.yaml on disk, same parser, no repo needed
   repair-hooks                                    rewrite repo hooks to point to current binary
   shell <username>                                handle a git SSH session (used in authorized_keys)
   pre-receive <username>                          pre-receive hook: enforce RW vs RW+ (force push)
@@ -49,11 +51,7 @@ func main() {
 	case "sync":
 		err = admin.Sync()
 	case "check":
-		rev := "HEAD"
-		if len(os.Args) >= 3 {
-			rev = os.Args[2]
-		}
-		err = admin.Check(rev)
+		err = runCheck(os.Args[2:])
 	case "repair-hooks":
 		err = admin.RepairHooks()
 	case "setup":
@@ -67,6 +65,24 @@ func main() {
 		fmt.Fprintf(os.Stderr, "repoMouse: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// runCheck dispatches `repomouse check`: no argument reads the admin repo's
+// HEAD, one argument reads that revision, and --file reads a path on disk. The
+// file form is what a repo-level gate uses before anything is pushed.
+func runCheck(args []string) error {
+	switch {
+	case len(args) == 0:
+		return admin.Check("HEAD")
+	case args[0] == "--file" || args[0] == "-f":
+		if len(args) < 2 {
+			return fmt.Errorf("check: %s needs a path", args[0])
+		}
+		return admin.CheckFile(args[1])
+	case len(args) == 1 && !strings.HasPrefix(args[0], "-"):
+		return admin.Check(args[0])
+	}
+	return fmt.Errorf("check: unexpected arguments %v", args)
 }
 
 func fatalf(format string, args ...any) {

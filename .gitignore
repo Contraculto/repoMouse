@@ -31,4 +31,6 @@ vendor/
 .cursorules
 .aider*
 .copilot/
-*.aider
+
+# Local build output
+/dist/

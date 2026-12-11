@@ -599,3 +599,33 @@ func TestE2E_checkCommand(t *testing.T) {
 		t.Errorf("check output does not name the duplicate key:\n%s", out)
 	}
 }
+
+// TestE2E_checkFile is the gate a repo runs before pushing: a path on disk,
+// parsed by the same code the server runs.
+func TestE2E_checkFile(t *testing.T) {
+	s := newTestServer(t)
+
+	good := filepath.Join(s.home, "good.yaml")
+	if err := os.WriteFile(good, []byte(s.configYAML()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := s.cli(nil, "check", "--file", good); err != nil {
+		t.Fatalf("check --file on a valid config failed: %v\n%s", err, out)
+	}
+
+	bad := filepath.Join(s.home, "bad.yaml")
+	if err := os.WriteFile(bad, []byte(s.configYAML()+"\n  proj:\n    rules:\n      - \"RW = bob\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := s.cli(nil, "check", "--file", bad)
+	if err == nil {
+		t.Fatalf("check --file accepted a duplicate repo key:\n%s", out)
+	}
+	if !strings.Contains(out, "already defined") {
+		t.Errorf("output does not name the duplicate key:\n%s", out)
+	}
+
+	if out, err := s.cli(nil, "check", "--file"); err == nil {
+		t.Errorf("check --file without a path was accepted:\n%s", out)
+	}
+}

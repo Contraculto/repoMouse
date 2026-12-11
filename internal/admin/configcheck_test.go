@@ -143,3 +143,39 @@ func TestCheckAt_rejectsUnknownPermission(t *testing.T) {
 		t.Fatal("CheckAt accepted an invalid permission rule")
 	}
 }
+
+func TestCheckFile_acceptsValidConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(validConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckFile(path); err != nil {
+		t.Fatalf("CheckFile: %v", err)
+	}
+}
+
+func TestCheckFile_rejectsDuplicateKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	duplicated := validConfig + "  myrepo:\n    rules:\n      - RW+ = alice\n"
+	if err := os.WriteFile(path, []byte(duplicated), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := CheckFile(path)
+	if err == nil {
+		t.Fatal("CheckFile accepted a duplicate repo key")
+	}
+	if !strings.Contains(err.Error(), "already defined") {
+		t.Errorf("error does not name the duplicate key: %v", err)
+	}
+	// A gate runs on a path, so the message has to say which file it looked at.
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error does not name the file: %v", err)
+	}
+}
+
+func TestCheckFile_rejectsMissingFile(t *testing.T) {
+	if err := CheckFile(filepath.Join(t.TempDir(), "nope.yaml")); err == nil {
+		t.Fatal("CheckFile accepted a path that does not exist")
+	}
+}

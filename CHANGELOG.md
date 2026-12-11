@@ -10,6 +10,9 @@ All notable changes to repoMouse are documented here. The format is based on
 
 - `repomouse check [REV]` parses and validates `config.yaml` from a revision of
   the admin repo without applying it.
+- `repomouse check --file PATH` validates a `config.yaml` on disk with the same
+  parser, so a repo gate cannot disagree with the server about what is valid.
+- `scripts/build.sh` builds `dist/repomouse` for local use.
 
 ### Fixed
 
