@@ -142,3 +142,67 @@ repos:
 		t.Errorf("hook not repaired: %s", hook)
 	}
 }
+
+// A repo without a pre-receive hook is the state the admin repo was in: setup
+// installed only post-receive, so nothing validated config.yaml. repair-hooks
+// has to create the missing hook, not just refresh the ones it finds.
+func TestRepairHooks_createsMissingPreReceive(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	home := t.TempDir()
+	reposDir := filepath.Join(home, "repos")
+	t.Setenv("HOME", home)
+
+	adminPath := filepath.Join(reposDir, "admin.git")
+	if err := os.MkdirAll(reposDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("git", "init", "--bare", adminPath).Run(); err != nil {
+		t.Fatal(err)
+	}
+	// `git init` ships only *.sample files: the repo has no hooks at all, which
+	// is also true of a repo created before the hook existed.
+	cfgYAML := `
+server:
+  repos_dir: ` + reposDir + `
+users:
+  alice:
+    admin: true
+    keys:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID alice@laptop"
+repos:
+  myrepo:
+    rules:
+      - "RW+ = alice"
+`
+	if err := commitInitialConfig(adminPath, cfgYAML); err != nil {
+		t.Fatalf("commitInitialConfig: %v", err)
+	}
+	if err := Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	fakeBin := filepath.Join(home, "bin", "repomouse")
+	origExec := executablePath
+	executablePath = func() (string, error) { return fakeBin, nil }
+	defer func() { executablePath = origExec }()
+
+	if err := RepairHooks(); err != nil {
+		t.Fatalf("RepairHooks: %v", err)
+	}
+
+	for _, repo := range []string{"admin", "myrepo"} {
+		path := filepath.Join(reposDir, repo+".git", "hooks", "pre-receive")
+		hook, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s: pre-receive hook not created: %v", repo, err)
+		}
+		if !strings.Contains(string(hook), fakeBin) {
+			t.Errorf("%s: pre-receive hook does not point at the binary: %s", repo, hook)
+		}
+		if _, err := os.Stat(filepath.Join(reposDir, repo+".git", "hooks", "post-receive")); !os.IsNotExist(err) {
+			t.Errorf("%s: post-receive hook was created for a repo that had none", repo)
+		}
+	}
+}

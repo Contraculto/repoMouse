@@ -64,7 +64,9 @@ func RepairHooks() error {
 			fmt.Fprintf(os.Stderr, "repoMouse: repaired %s\n", preReceive)
 		}
 
-		if updated, err := repairHook(postReceive, buildPostReceiveHook(exePath)); err != nil {
+		// post-receive is optional (only the admin repo needs it); create it only
+		// where repomouse already put one, so another tool's hook is never replaced.
+		if updated, err := repairExistingHook(postReceive, buildPostReceiveHook(exePath)); err != nil {
 			return fmt.Errorf("repairing %s: %w", postReceive, err)
 		} else if updated {
 			repaired++
@@ -74,6 +76,15 @@ func RepairHooks() error {
 
 	fmt.Fprintf(os.Stderr, "repoMouse: repaired %d hook(s)\n", repaired)
 	return nil
+}
+
+// repairExistingHook is repairHook for hooks that must not be created: a repo
+// with no post-receive hook simply does not sync on push.
+func repairExistingHook(path, content string) (bool, error) {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return false, nil
+	}
+	return repairHook(path, content)
 }
 
 func isBareRepo(path string) bool {
@@ -98,13 +109,15 @@ func shQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// repairHook overwrites path with content only if path exists and was created
-// by repomouse (identified by a shebang and a repomouse exec line).
+// repairHook overwrites path with content if the file is missing, or if it
+// exists and was created by repomouse (identified by a shebang and a repomouse
+// exec line). A missing pre-receive hook is exactly how the admin repo ended up
+// without config validation: setup only installed post-receive there.
 func repairHook(path, content string) (bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, nil
+			return true, writeFileAtomic(path, []byte(content), 0755)
 		}
 		return false, err
 	}
