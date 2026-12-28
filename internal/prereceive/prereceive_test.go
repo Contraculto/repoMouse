@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"contraculto.com/repomouse/internal/config"
 	"testing"
 )
 
@@ -92,10 +94,14 @@ repos:
 
 // makeAdminRepo is makeRepo under the name the pre-receive hook resolves for the
 // admin repo ("admin.git"), so the config check can read the pushed commits.
-func makeAdminRepo(t *testing.T) (repoPath, mainSHA, topicSHA string) {
+func makeAdminRepo(t *testing.T, home string) (repoPath, mainSHA, topicSHA string) {
 	t.Helper()
 	created, mainSHA, topicSHA := makeRepo(t)
-	repoPath = filepath.Join(filepath.Dir(created), "admin.git")
+	repoDir := filepath.Join(home, "repos")
+	if err := os.MkdirAll(repoDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	repoPath = filepath.Join(repoDir, "admin.git")
 	if err := os.Rename(created, repoPath); err != nil {
 		t.Fatal(err)
 	}
@@ -290,9 +296,9 @@ func commitConfig(t *testing.T, repoPath, parent, content string) string {
 }
 
 func TestRunChecks_adminForcePushAllowedForAdmin(t *testing.T) {
-	repoPath, mainSHA, topicSHA := makeAdminRepo(t)
 	home := t.TempDir()
-	writeCacheAdmin(t, home, filepath.Dir(repoPath), "true")
+	repoPath, mainSHA, topicSHA := makeAdminRepo(t, home)
+	writeCacheAdmin(t, home, filepath.Join(home, "custom-repos"), "true")
 	t.Setenv("HOME", home)
 	t.Setenv("REPOMOUSE_REPO", "admin")
 
@@ -351,9 +357,9 @@ func TestRunChecks_rejectsUnsafeRepoEnv(t *testing.T) {
 // A config push that would break sync is rejected before the ref moves: the
 // server keeps running the previous config and the pusher sees an error.
 func TestRunChecks_adminBrokenConfigRejected(t *testing.T) {
-	repoPath, mainSHA, _ := makeAdminRepo(t)
 	home := t.TempDir()
-	writeCacheAdmin(t, home, filepath.Dir(repoPath), "true")
+	repoPath, mainSHA, _ := makeAdminRepo(t, home)
+	writeCacheAdmin(t, home, filepath.Join(home, "repos"), "true")
 	t.Setenv("HOME", home)
 	t.Setenv("REPOMOUSE_REPO", "admin")
 
@@ -374,14 +380,97 @@ func TestRunChecks_adminBrokenConfigRejected(t *testing.T) {
 
 // A new repo added by the config must be valid too, not just the ACLs.
 func TestRunChecks_adminMissingConfigRejected(t *testing.T) {
-	repoPath, mainSHA, _ := makeAdminRepo(t)
 	home := t.TempDir()
-	writeCacheAdmin(t, home, filepath.Dir(repoPath), "true")
+	_, mainSHA, _ := makeAdminRepo(t, home)
+	writeCacheAdmin(t, home, filepath.Join(home, "repos"), "true")
 	t.Setenv("HOME", home)
 	t.Setenv("REPOMOUSE_REPO", "admin")
 
 	// makeRepo's commits carry no config.yaml at all.
 	if err := runChecks("alice", feed(mainSHA, mainSHA, "refs/heads/main")); err == nil {
 		t.Fatal("push without config.yaml was accepted")
+	}
+}
+
+func TestRepoNameFromDir_nestedAndCustomReposDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfg := &config.Config{ReposDir: filepath.Join(home, "git-repos")}
+
+	cases := []struct {
+		wd   string
+		want string
+	}{
+		{filepath.Join(cfg.ReposDir, "team", "proj.git"), "team/proj"},
+		{filepath.Join(cfg.ReposDir, "plain.git"), "plain"},
+		{filepath.Join(home, "repos", "admin.git"), "admin"},
+		{cfg.ReposDir, ""},
+		{filepath.Join(home, "other", "x.git"), ""},
+	}
+	for _, tc := range cases {
+		if got := repoNameFromDir(cfg, tc.wd); got != tc.want {
+			t.Errorf("repoNameFromDir(%q) = %q, want %q", tc.wd, got, tc.want)
+		}
+	}
+}
+
+func TestRunChecks_localAdminPushWithCustomReposDir(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	home := t.TempDir()
+	adminDir := filepath.Join(home, "repos")
+	if err := os.MkdirAll(adminDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	adminRepo := filepath.Join(adminDir, "admin.git")
+	t.Setenv("HOME", home)
+	customRepos := filepath.Join(home, "git-repos")
+	cfgYAML := "server:\n  repos_dir: " + customRepos + "\nusers:\n  alice:\n    admin: true\n    keys:\n      - \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID alice@laptop\"\n"
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("", "git", "init", "--bare", adminRepo)
+	work := t.TempDir()
+	runGit(work, "git", "init", "-b", "main", work)
+	runGit(work, "git", "config", "user.email", "test@example.com")
+	runGit(work, "git", "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(work, "config.yaml"), []byte(cfgYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(work, "git", "add", "config.yaml")
+	runGit(work, "git", "commit", "-m", "config")
+	runGit(work, "git", "remote", "add", "origin", adminRepo)
+	runGit(work, "git", "push", "origin", "main")
+	mainSHA := runGit(work, "git", "rev-parse", "HEAD")
+
+	cacheDir := filepath.Join(home, ".repomouse")
+	if err := os.MkdirAll(cacheDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "config.yaml"), []byte(cfgYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	oldWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(adminRepo); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(oldWd) }()
+	t.Setenv("REPOMOUSE_REPO", "")
+
+	if err := runChecks("", feed(zeroSHA, mainSHA, "refs/heads/main")); err != nil {
+		t.Fatalf("local admin push rejected under custom repos_dir: %v", err)
 	}
 }

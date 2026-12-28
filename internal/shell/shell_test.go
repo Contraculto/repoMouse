@@ -376,3 +376,35 @@ repos:
 		t.Errorf("REPOMOUSE_REPO = %q, want newrepo", got)
 	}
 }
+
+func TestRun_adminUsesHomeReposWithCustomReposDir(t *testing.T) {
+	home, _, cacheDir := setupTestHome(t)
+	customRepos := filepath.Join(home, "git-repos")
+	cfgYAML := "server:\n  repos_dir: " + customRepos + "\n" + `
+users:
+  alice:
+    admin: true
+    keys:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID alice@laptop"
+`
+	if err := os.WriteFile(filepath.Join(cacheDir, "config.yaml"), []byte(cfgYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	adminPath := filepath.Join(home, "repos", "admin.git")
+	if err := os.MkdirAll(adminPath, 0750); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("SSH_ORIGINAL_COMMAND", "git-upload-pack 'admin.git'")
+	_, gotArgv, restore := captureExec(t)
+	defer restore()
+
+	if err := runChecks("alice"); err != nil {
+		t.Fatalf("admin clone denied with custom repos_dir: %v", err)
+	}
+	wantArgv := []string{"git-upload-pack", adminPath}
+	if len(*gotArgv) != 2 || (*gotArgv)[0] != wantArgv[0] || (*gotArgv)[1] != wantArgv[1] {
+		t.Errorf("exec argv = %v, want %v", *gotArgv, wantArgv)
+	}
+}

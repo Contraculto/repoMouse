@@ -87,3 +87,22 @@ func TestSetup_requiresFlags(t *testing.T) {
 		t.Fatal("expected error when --admin-key is missing")
 	}
 }
+
+func TestSetup_rejectsInvalidArgsBeforeCreatingAdminRepo(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	cases := [][]string{
+		{"--admin-user", "bad name", "--admin-key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID alice@laptop"},
+		{"--admin-user", "..", "--admin-key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID alice@laptop"},
+		{"--admin-user", "alice", "--admin-key", "ssh-ed25519"},
+	}
+	for _, args := range cases {
+		if err := Setup(args); err == nil {
+			t.Errorf("Setup(%v) succeeded, want error", args)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, "repos", "admin.git")); !os.IsNotExist(err) {
+		t.Fatalf("admin repo was created on invalid setup args: err=%v", err)
+	}
+}

@@ -63,18 +63,6 @@ func Run(username string) error {
 func runChecks(username string, stdin io.Reader) error {
 	repoName := os.Getenv("REPOMOUSE_REPO")
 	local := username == ""
-	if repoName == "" {
-		// A local push (git as the repo owner, no SSH session) gets no
-		// REPOMOUSE_REPO from the shell wrapper. Derive it from the bare repo the
-		// hook runs in instead of rejecting the push outright.
-		repoName = repoNameFromCwd()
-		if repoName == "" {
-			return fmt.Errorf("cannot tell which repository this hook runs for (REPOMOUSE_REPO unset)")
-		}
-	}
-	if err := config.ValidateRepoName(repoName); err != nil {
-		return fmt.Errorf("invalid REPOMOUSE_REPO: %w", err)
-	}
 
 	cachePath, err := config.CachePath()
 	if err != nil {
@@ -85,7 +73,23 @@ func runChecks(username string, stdin io.Reader) error {
 		return err
 	}
 
-	repoPath := config.RepoPath(cfg.ReposDir, repoName)
+	if repoName == "" {
+		// A local push (git as the repo owner, no SSH session) gets no
+		// REPOMOUSE_REPO from the shell wrapper. Derive it from the bare repo the
+		// hook runs in instead of rejecting the push outright.
+		repoName = repoNameFromCwd(cfg)
+		if repoName == "" {
+			return fmt.Errorf("cannot tell which repository this hook runs for (REPOMOUSE_REPO unset)")
+		}
+	}
+	if err := config.ValidateRepoName(repoName); err != nil {
+		return fmt.Errorf("invalid REPOMOUSE_REPO: %w", err)
+	}
+
+	repoPath, err := cfg.RepoDirPath(repoName)
+	if err != nil {
+		return fmt.Errorf("resolving repo path: %w", err)
+	}
 
 	scanner := bufio.NewScanner(stdin)
 	var updates []refUpdate
@@ -155,12 +159,25 @@ func checkAdminConfig(repoPath string, updates []refUpdate) error {
 
 // repoNameFromCwd names the repository from the directory the hook runs in:
 // receive-pack runs hooks with the bare repo as its working directory.
-func repoNameFromCwd() string {
+func repoNameFromCwd(cfg *config.Config) string {
 	wd, err := os.Getwd()
 	if err != nil {
 		return ""
 	}
-	name := strings.TrimSuffix(filepath.Base(wd), ".git")
+	return repoNameFromDir(cfg, wd)
+}
+
+func repoNameFromDir(cfg *config.Config, wd string) string {
+	if adminPath, err := config.AdminRepoPath(); err == nil {
+		if rel, err := filepath.Rel(adminPath, wd); err == nil && rel == "." {
+			return config.AdminRepoName
+		}
+	}
+	rel, err := filepath.Rel(cfg.ReposDir, wd)
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return ""
+	}
+	name := strings.TrimSuffix(filepath.ToSlash(rel), ".git")
 	if err := config.ValidateRepoName(name); err != nil {
 		return ""
 	}

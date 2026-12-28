@@ -314,11 +314,21 @@ func RepoPath(reposDir, name string) string {
 	return filepath.Join(reposDir, name+".git")
 }
 
+// RepoDirPath returns the bare git path for name. The reserved admin repo
+// always lives at $HOME/repos/admin.git regardless of server.repos_dir, so a
+// custom repos_dir never strands or shadows the config repository.
+func (c *Config) RepoDirPath(name string) (string, error) {
+	if name == AdminRepoName {
+		return AdminRepoPath()
+	}
+	return RepoPath(c.ReposDir, name), nil
+}
+
 // ValidateName rejects user and group names that contain unsafe characters.
 // Allowed characters are letters, digits, '_', '-', and '.'.
 func ValidateName(name string) error {
-	if name == "" {
-		return fmt.Errorf("empty name")
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid name %q", name)
 	}
 	for _, r := range name {
 		if !isSafeNameRune(r) {

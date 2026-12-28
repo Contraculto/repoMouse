@@ -26,7 +26,24 @@ All notable changes to repoMouse are documented here. The format is based on
 - Local pushes (no `REPOMOUSE_REPO`, e.g. `git push /srv/repos/x.git`) derive the
   repo name from the hook's working directory instead of being rejected, and
   skip the user checks that only make sense over SSH. Config validation still
-  runs for them.
+  runs for them. Namespaced repos (`team/proj`) and local pushes to `admin` now
+  derive the full repo name from the hook directory.
+- The `admin` repo is resolved at `$HOME/repos/admin.git` for SSH sessions and
+  pre-receive hooks even when `server.repos_dir` is customized. Previously
+  setting `repos_dir` to another directory made `admin` unreachable over SSH.
+- `repair-hooks` now scans `repos_dir` recursively, so namespaced repos such as
+  `team/proj.git` get their hooks updated, and it also repairs `admin.git` when
+  `repos_dir` points somewhere other than `$HOME/repos`.
+- `setup` validates `--admin-user` and `--admin-key` and parses the starter
+  config before creating `~/repos/admin.git`. Bad flags now fail cleanly
+  instead of leaving an `admin.git` that blocks a corrected re-run.
+- User and group names `.` and `..` are rejected.
+- `deploy.sh` runs its post-deploy refresh with `sudo -H` so `HOME` is the repo
+  user's home even when sudoers keeps root's environment, and honors `GOARCH`
+  instead of hardcoding `amd64`.
+- `README.md` install order no longer runs `deploy.sh`'s refresh before the
+  `mouse` user and admin repo exist, and the post-setup steps define a repo
+  before cloning it.
 
 ## [1.2.0] - 2026-12-06
 

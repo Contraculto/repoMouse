@@ -206,3 +206,65 @@ repos:
 		}
 	}
 }
+
+func TestRepairHooks_nestedReposAndAdminWithCustomReposDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	customRepos := filepath.Join(home, "git-repos")
+	cacheDir := filepath.Join(home, ".repomouse")
+	if err := os.MkdirAll(cacheDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := "server:\n  repos_dir: " + customRepos + "\nusers:\n  alice:\n    admin: true\n    keys:\n      - \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID alice@laptop\"\n"
+	if err := os.WriteFile(filepath.Join(cacheDir, "config.yaml"), []byte(cfgYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	makeBare := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(path, "hooks"), 0750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "config"), []byte("[core]\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	oldPath := "/old/path/to/repomouse"
+	nested := filepath.Join(customRepos, "team", "proj.git")
+	makeBare(nested)
+	preNested := filepath.Join(nested, "hooks", "pre-receive")
+	if err := os.WriteFile(preNested, []byte(buildPreReceiveHook(oldPath)), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	adminRepo := filepath.Join(home, "repos", "admin.git")
+	makeBare(adminRepo)
+	postAdmin := filepath.Join(adminRepo, "hooks", "post-receive")
+	if err := os.WriteFile(postAdmin, []byte(buildPostReceiveHook(oldPath)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	preAdmin := filepath.Join(adminRepo, "hooks", "pre-receive")
+
+	fakeBin := filepath.Join(home, "bin", "repomouse")
+	origExec := executablePath
+	executablePath = func() (string, error) { return fakeBin, nil }
+	defer func() { executablePath = origExec }()
+
+	if err := RepairHooks(); err != nil {
+		t.Fatalf("RepairHooks: %v", err)
+	}
+
+	for _, hook := range []string{preNested, postAdmin, preAdmin} {
+		data, err := os.ReadFile(hook)
+		if err != nil {
+			t.Fatalf("reading %s: %v", hook, err)
+		}
+		if !strings.Contains(string(data), fakeBin) {
+			t.Errorf("hook %s still has stale binary path: %s", hook, data)
+		}
+	}
+}

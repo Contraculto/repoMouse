@@ -14,6 +14,7 @@ set -euo pipefail
 #   DEPLOY_PATH   where to install the binary on the server (default: /usr/local/bin/repomouse)
 #   DEPLOY_REPO_USER  user that owns the repos (default: mouse)
 #   DEPLOY_RELOAD run `repair-hooks` + `sync` as DEPLOY_REPO_USER afterwards (default: 1)
+#   GOARCH        target CPU architecture (default: amd64)
 
 DRY_RUN=0
 QUICK=0
@@ -21,7 +22,7 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --quick)   QUICK=1 ;;
-    -h|--help) sed -n '4,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -32,7 +33,8 @@ done
 : "${DEPLOY_REPO_USER:=mouse}"
 : "${DEPLOY_RELOAD:=1}"
 
-BINARY=repomouse-linux-amd64
+GOARCH="${GOARCH:-amd64}"
+BINARY="repomouse-linux-${GOARCH}"
 trap 'rm -f "$BINARY"' EXIT
 
 if [[ "$QUICK" == "0" ]]; then
@@ -41,8 +43,8 @@ if [[ "$QUICK" == "0" ]]; then
   go vet ./...
 fi
 
-echo "==> Building repomouse for linux/amd64"
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+echo "==> Building repomouse for linux/${GOARCH}"
+CGO_ENABLED=0 GOOS=linux GOARCH="${GOARCH}" \
   go build -trimpath -ldflags="-s -w" -o "$BINARY" ./cmd/repomouse
 echo "    $(du -sh "$BINARY" | cut -f1) — OK"
 
@@ -68,7 +70,7 @@ if [[ "$DEPLOY_RELOAD" == "1" ]]; then
   if [[ "$DEPLOY_USER" == "$DEPLOY_REPO_USER" ]]; then
     remote_prefix=""
   else
-    remote_prefix="sudo -u '${DEPLOY_REPO_USER}' -- "
+    remote_prefix="sudo -H -u '${DEPLOY_REPO_USER}' -- "
   fi
   ssh "${DEPLOY_USER}@${DEPLOY_HOST}" \
     "${remote_prefix}'${DEPLOY_PATH}' repair-hooks && \

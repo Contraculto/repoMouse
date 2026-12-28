@@ -146,7 +146,7 @@ func TestValidateName(t *testing.T) {
 		})
 	}
 
-	invalid := []string{"", "alice@host", "group/name", "user name", "user\"name", "user'name"}
+	invalid := []string{"", ".", "..", "alice@host", "group/name", "user name", "user\"name", "user'name"}
 	for _, name := range invalid {
 		t.Run("invalid_"+name, func(t *testing.T) {
 			if err := ValidateName(name); err == nil {
@@ -374,5 +374,29 @@ func TestParse_rejectsInvalidPreviousNames(t *testing.T) {
 				t.Errorf("error %q does not contain %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestRepoDirPath_adminAlwaysInHomeRepos(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfg := &Config{ReposDir: filepath.Join(home, "git-repos")}
+
+	gotAdmin, err := cfg.RepoDirPath(AdminRepoName)
+	if err != nil {
+		t.Fatalf("RepoDirPath(admin): %v", err)
+	}
+	wantAdmin := filepath.Join(home, "repos", "admin.git")
+	if gotAdmin != wantAdmin {
+		t.Errorf("admin path = %q, want %q", gotAdmin, wantAdmin)
+	}
+
+	gotRepo, err := cfg.RepoDirPath("team/proj")
+	if err != nil {
+		t.Fatalf("RepoDirPath(team/proj): %v", err)
+	}
+	wantRepo := filepath.Join(cfg.ReposDir, "team", "proj.git")
+	if gotRepo != wantRepo {
+		t.Errorf("team/proj path = %q, want %q", gotRepo, wantRepo)
 	}
 }

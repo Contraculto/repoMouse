@@ -34,6 +34,12 @@ you                     server (OpenSSH)           repomouse
 
 ### Build and deploy
 
+Create the repo-owning user on the server first:
+
+```bash
+ssh root@yourserver.com 'useradd -m -s /bin/bash mouse'
+```
+
 Use the deploy script: it builds a static binary, copies it to the server and
 verifies it runs:
 
@@ -41,7 +47,17 @@ verifies it runs:
 DEPLOY_HOST=yourserver.com ./deploy.sh          # DEPLOY_USER, DEPLOY_PATH are optional
 ```
 
-Or build manually:
+If the admin repo does not exist yet (first install before `setup` below), or the
+repo-owning user is not created yet, run the first deploy with `DEPLOY_RELOAD=0`
+so the script stops after installing the binary. Set `GOARCH` for arm64 servers:
+
+```bash
+DEPLOY_HOST=yourserver.com DEPLOY_RELOAD=0 ./deploy.sh
+# e.g. GOARCH=arm64 DEPLOY_RELOAD=0 DEPLOY_HOST=yourserver.com ./deploy.sh
+```
+
+Or build manually. After replacing an existing binary this way, run
+`repomouse repair-hooks` and `repomouse sync` on the server as the repo user:
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o repomouse ./cmd/repomouse
@@ -51,16 +67,32 @@ scp repomouse root@yourserver.com:/usr/local/bin/repomouse
 ### One-time server setup
 
 ```bash
-# on the server, as root
+# on the server, as root (skip useradd if mouse already exists)
 useradd -m -s /bin/bash mouse
 
-# as the repo-owning user — setup writes ~/repos and ~/.ssh for that user
-sudo -u mouse repomouse setup --admin-user yourname --admin-key "ssh-ed25519 AAAA..."
+# as the repo-owning user (-H sets HOME to mouse's home); setup writes
+# ~/repos/admin.git, hooks and ~/.ssh/authorized_keys for that user
+sudo -H -u mouse repomouse setup --admin-user yourname --admin-key "ssh-ed25519 AAAA..."
 ```
 
-This initializes `~/repos/admin.git` with a starter `config.yaml`, installs the post-receive hook, and writes the first `authorized_keys`. Output tells you where to go next.
+This initializes `~/repos/admin.git` with a starter `config.yaml`, installs the hooks, and writes the first `authorized_keys`.
 
-Then `git clone mouse@yourserver.com:reponame`.
+From your workstation, clone `admin`, define a repository in `config.yaml`, and
+push it. Only repos defined in `config.yaml` exist, so cloning another name
+before pushing it will be denied:
+
+```bash
+git clone mouse@yourserver.com:admin
+cd admin
+# edit config.yaml and add a repo under repos: giving yourself access, e.g.:
+#   repos:
+#     myproject:
+#       rules:
+#         - RW+ = yourname
+git add config.yaml && git commit -m "add myproject" && git push
+
+git clone mouse@yourserver.com:myproject
+```
 
 ## Configuration
 
@@ -75,9 +107,10 @@ git push   # changes apply immediately via post-receive hook
 
 ### config.yaml
 
-`server.repos_dir` must be an absolute path (defaults to `$HOME/repos`). Repo
-names are validated (no `..`, no absolute paths) and `admin` is reserved for
-the config repo.
+`server.repos_dir` must be an absolute path (defaults to `$HOME/repos`). It sets
+where named repositories live; the `admin` config repo always lives at
+`$HOME/repos/admin.git`. Repo names are validated (no `..`, no absolute paths)
+and `admin` is reserved for the config repo.
 
 ```yaml
 # optional — defaults to $HOME/repos

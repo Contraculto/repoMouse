@@ -24,6 +24,16 @@ func Setup(args []string) error {
 	if *adminUser == "" || *adminKey == "" {
 		return fmt.Errorf("--admin-user and --admin-key are required\n\nExample:\n  repomouse setup --admin-user alice --admin-key \"ssh-ed25519 AAAA...\"")
 	}
+	if err := config.ValidateName(*adminUser); err != nil {
+		return fmt.Errorf("invalid --admin-user: %w", err)
+	}
+	if err := config.ValidateSSHKey(*adminKey); err != nil {
+		return fmt.Errorf("invalid --admin-key: %w", err)
+	}
+	initialConfig := buildInitialConfig(*adminUser, *adminKey)
+	if _, err := config.Parse([]byte(initialConfig)); err != nil {
+		return fmt.Errorf("starter config is invalid: %w", err)
+	}
 
 	adminPath, err := config.AdminRepoPath()
 	if err != nil {
@@ -55,7 +65,6 @@ func Setup(args []string) error {
 		return fmt.Errorf("installing post-receive hook: %w", err)
 	}
 
-	initialConfig := buildInitialConfig(*adminUser, *adminKey)
 	if err := commitInitialConfig(adminPath, initialConfig); err != nil {
 		return fmt.Errorf("committing initial config: %w", err)
 	}

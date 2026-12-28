@@ -37,10 +37,12 @@ repomouse/
     access/access.go             permission rule engine
     shell/shell.go               the hot path: SSH → git
     prereceive/prereceive.go     force-push hook
+    repo/head.go                 shared default-branch/HEAD repair
     admin/
       setup.go                   one-time initialization
       sync.go                    rebuild authorized_keys, create repos
-      repair.go                  repoint repo hooks after a binary move
+      repair.go                  repoint or create repo hooks after a binary move
+      configcheck.go             check command and admin config validation
 ```
 
 ---
@@ -49,10 +51,11 @@ repomouse/
 
 Pure dispatch. Reads `os.Args[1]` and calls into the right package. No logic here — it just maps subcommands to functions and exits on error.
 
-Five subcommands:
+Six subcommands:
 - `shell` — runs on every git operation (the hot path)
 - `pre-receive` — runs inside a repo during push (the hook)
 - `sync` — admin operation: rebuild authorized_keys and create repos
+- `check [REV]` / `check --file PATH` — validate config.yaml without applying it
 - `setup` — one-time initialization
 - `repair-hooks` — repoint repo hooks at the current binary path after a move
 
@@ -176,7 +179,9 @@ For each ref:
 
 If the user doesn't have `OpForce` permission and a force push is detected, print an error and `os.Exit(1)`. A non-zero exit from pre-receive aborts the entire push. Git never writes the new objects to the repo.
 
-Once every check passes, the hook repairs an **unborn `HEAD`**. A repo created by `sync` starts as `HEAD -> refs/heads/main`; push a `master` project into it and `HEAD` points at a branch that does not exist. `git clone` of such a repo exits 0 and checks out nothing, warning only on stderr — invisible to existing checkouts, fatal on a fresh clone (CI, new machine). On the repository's first push the branch being pushed wins; afterwards `main`, then `master`, then the most recently committed branch wins, so an established default is never moved by pushing a topic branch. This is best effort: a cosmetic ref must never reject a valid push.
+On a push to `admin`, `checkAdminConfig` validates `config.yaml` at every pushed branch head via `admin.CheckAt` and rejects the push when it does not parse, so the previous config stays in effect. A local push (empty `REPOMOUSE_USER`, e.g. `git push /path/repo.git` on the server) takes the repo name from the hook's working directory and skips the per-user force check; the admin config check still runs.
+
+Once every check passes, the hook repairs an **unborn `HEAD`** (implemented in `internal/repo/head.go` and shared with `sync`). A repo created by `sync` starts as `HEAD -> refs/heads/main`; push a `master` project into it and `HEAD` points at a branch that does not exist. `git clone` of such a repo exits 0 and checks out nothing, warning only on stderr. That warning is invisible to existing checkouts and fatal on a fresh clone (CI, new machine). On the repository's first push the branch being pushed wins; afterwards `main`, then `master`, then the most recently committed branch wins, so an established default is never moved by pushing a topic branch. This is best effort: a cosmetic ref must never reject a valid push.
 
 The repair writes `HEAD` itself (temp file + rename) instead of calling `git symbolic-ref`: receive-pack runs hooks inside its object quarantine, where git refuses **any** ref update with "ref updates forbidden inside quarantine environment", so a `symbolic-ref` there fails silently and the heal never happens.
 
@@ -185,6 +190,12 @@ The repair writes `HEAD` itself (temp file + rename) instead of calling `git sym
 ### `internal/repo/head.go`
 
 The HEAD maintenance shared by `sync` and the pre-receive hook: `SymbolicHEAD` (branch `HEAD` points at, or detached), `HealHEAD` (repoint an unborn `HEAD`, writing `HEAD` directly so it also works inside receive-pack's quarantine), and the branch-name validation applied before a client-supplied branch name is written into a ref. Unit tests cover first push, `main`/`master` preference, deleted defaults, detached `HEAD`, hostile branch names, and the quarantine environment.
+
+---
+
+### `internal/admin/configcheck.go`
+
+`check` validates `config.yaml` without applying it: `Check(rev)` reads `HEAD` or a named revision from the admin repo, `CheckFile(path)` validates a file on disk, and both use the same `config.Parse` as the server. `CheckAt` is the revision form the admin pre-receive hook calls. The same parser on both sides means a local gate cannot disagree with what the server accepts.
 
 ---
 
@@ -222,7 +233,8 @@ One-time initialization. Takes `--admin-user` and `--admin-key` flags.
 3. Install the post-receive hook in admin.git pointing to `repomouse sync`.
 4. Generate an initial `config.yaml` with the admin user and commented-out examples.
 5. Commit it: create a temp dir, `git init`, write the file, `git commit`, `git push adminPath HEAD:main` — then `git symbolic-ref HEAD refs/heads/main` in the bare repo so HEAD points correctly.
-6. Call `Sync()` directly — this writes the cache, writes authorized_keys with the first key, and leaves the system in a fully operational state.
+6. Install admin's pre-receive hook after that first commit (the hook fires on the push too, and setup only installs post-receive before it).
+7. Call `Sync()` directly. This writes the cache, writes authorized_keys with the first key, and leaves the system in a fully operational state.
 
 After setup, the admin user can immediately `git clone mouse@host:admin` and start editing config.
 
@@ -230,7 +242,7 @@ After setup, the admin user can immediately `git clone mouse@host:admin` and sta
 
 ### `internal/admin/repair.go`
 
-`repair-hooks` rewrites the `pre-receive` and `post-receive` hooks in every bare repo under `repos_dir` (including `admin.git`) so they point at the current binary path. Run it after moving or renaming the binary — otherwise the hooks `exec` a path that no longer exists and every push fails. Only files that look like repoMouse hooks (shebang plus an `exec ... repomouse` line) are touched, so hand-written hooks are left alone.
+`repair-hooks` rewrites the `pre-receive` and `post-receive` hooks in every bare repo found recursively under `repos_dir` (including namespaced `team/proj.git` repos, plus `admin.git` at `$HOME/repos/admin.git` even when `repos_dir` is custom) so they point at the current binary path. It creates a missing `pre-receive` hook (admin and older repos had none, so config validation would never run) and repairs `post-receive` only where one already exists, so another tool's hook is never replaced. Run it after moving or renaming the binary. Otherwise the hooks `exec` a path that no longer exists and every push fails. Only files that look like repoMouse hooks (shebang plus an `exec ... repomouse` line) are touched, so hand-written hooks are left alone.
 
 ---
 

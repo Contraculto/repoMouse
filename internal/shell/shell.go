@@ -52,7 +52,10 @@ func runChecks(username string) error {
 		return fmt.Errorf("access denied: %s %q", opName(op), repoName)
 	}
 
-	repoPath := config.RepoPath(cfg.ReposDir, repoName)
+	repoPath, err := cfg.RepoDirPath(repoName)
+	if err != nil {
+		return fmt.Errorf("resolving repo path: %w", err)
+	}
 	if _, err := os.Stat(repoPath); err != nil {
 		return fmt.Errorf("repository %q does not exist", repoName)
 	}

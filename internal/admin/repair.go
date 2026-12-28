@@ -2,8 +2,10 @@ package admin
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"contraculto.com/repomouse/internal/config"
@@ -26,8 +28,9 @@ func binaryPath() (string, error) {
 	return p, nil
 }
 
-// RepairHooks rewrites pre-receive and post-receive hooks in every repo under
-// repos_dir so they point to the current repomouse binary path. Use this after
+// RepairHooks rewrites pre-receive and post-receive hooks in every bare repo
+// under repos_dir (including namespaced team/project repos) and in the admin
+// repo so they point to the current repomouse binary path. Use this after
 // moving the binary.
 func RepairHooks() error {
 	cfg, err := config.LoadCached()
@@ -40,20 +43,17 @@ func RepairHooks() error {
 		return fmt.Errorf("resolving binary path: %w", err)
 	}
 
-	entries, err := os.ReadDir(cfg.ReposDir)
+	adminPath, err := config.AdminRepoPath()
 	if err != nil {
-		return fmt.Errorf("reading repos dir: %w", err)
+		return err
+	}
+	repoPaths, err := listBareRepos(cfg.ReposDir, adminPath)
+	if err != nil {
+		return err
 	}
 
 	repaired := 0
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		repoPath := filepath.Join(cfg.ReposDir, entry.Name())
-		if !isBareRepo(repoPath) {
-			continue
-		}
+	for _, repoPath := range repoPaths {
 		preReceive := filepath.Join(repoPath, "hooks", "pre-receive")
 		postReceive := filepath.Join(repoPath, "hooks", "post-receive")
 
@@ -85,6 +85,48 @@ func repairExistingHook(path, content string) (bool, error) {
 		return false, nil
 	}
 	return repairHook(path, content)
+}
+
+// listBareRepos walks reposDir recursively so namespaced repos like
+// team/proj.git are included, and also includes the explicit extra paths
+// (such as the admin repo, which may live outside a custom repos_dir). Bare
+// repos are never descended into, and results are deduplicated and sorted.
+func listBareRepos(reposDir string, extra ...string) ([]string, error) {
+	seen := make(map[string]bool)
+	var repos []string
+	add := func(p string) {
+		clean := filepath.Clean(p)
+		if !seen[clean] && isBareRepo(clean) {
+			seen[clean] = true
+			repos = append(repos, clean)
+		}
+	}
+
+	err := filepath.WalkDir(reposDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if os.IsNotExist(walkErr) && path == reposDir {
+				return nil
+			}
+			return walkErr
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if path != reposDir && isBareRepo(path) {
+			add(path)
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walking repos dir %s: %w", reposDir, err)
+	}
+
+	for _, p := range extra {
+		add(p)
+	}
+	sort.Strings(repos)
+	return repos, nil
 }
 
 func isBareRepo(path string) bool {
