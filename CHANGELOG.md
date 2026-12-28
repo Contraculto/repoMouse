@@ -6,13 +6,14 @@ All notable changes to repoMouse are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-28
+
 ### Added
 
 - `repomouse check [REV]` parses and validates `config.yaml` from a revision of
   the admin repo without applying it.
 - `repomouse check --file PATH` validates a `config.yaml` on disk with the same
   parser, so a repo gate cannot disagree with the server about what is valid.
-- `scripts/build.sh` builds `dist/repomouse` for local use.
 
 ### Fixed
 
@@ -23,6 +24,8 @@ All notable changes to repoMouse are documented here. The format is based on
   answered "access denied", which reads like a permissions problem.
 - `sync` now says that a failure leaves the previous config in effect, since
   `post-receive` cannot fail the push.
+- `repair-hooks` creates a missing `pre-receive` hook instead of skipping it, so
+  the admin config check is installed on deploy and on repos that never had one.
 - Local pushes (no `REPOMOUSE_REPO`, e.g. `git push /srv/repos/x.git`) derive the
   repo name from the hook's working directory instead of being rejected, and
   skip the user checks that only make sense over SSH. Config validation still
