@@ -1,12 +1,14 @@
 # repoMouse
 
-Mini mousey GIT repos for everymouse.
+A self-hosted Git server in one Go binary. It uses OpenSSH for authentication and keeps users, groups and per-repository permissions in YAML.
+
+Website: [contraculto.com/repomouse](https://contraculto.com/repomouse/)
 
 [![CI](https://github.com/Contraculto/repoMouse/actions/workflows/ci.yml/badge.svg)](https://github.com/Contraculto/repoMouse/actions/workflows/ci.yml)
 
-A minimal self-hosted Git server. Allows you to keep several repos on your own server with multi user access using SSH public keys. A single binary, the only dependencies are openssh server and git.
+Keep several repositories on your own server with multi-user access through SSH public keys. The only runtime dependencies are an OpenSSH server and git.
 
-You can have multiple users or groups with different levels of permission to each of your repos, with all the configuration done by pushing a single yaml configuration file to the admin repository.
+Assign users or groups different permission levels per repository by pushing one YAML file to the admin repository.
 
 `sync` only manages the `authorized_keys` lines it wrote (tagged `repoMouse:<user>`), so a personal login key on the same account keeps working.
 
